@@ -1,9 +1,11 @@
 {
+    "pet_id": "pet01",
     "name": "Tama",
-    "satiety": 70,
+    "satiety": 80,
     "happiness": 80,
-    "energy": 60,
+    "energy": 70,
+    "is_alive": true,
     "is_sleeping": false,
     "sleep_end_time": null,
-    "last_update": 1794755306.6653366
+    "last_update": 1795399200.0
 }
