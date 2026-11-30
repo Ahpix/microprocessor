@@ -248,6 +248,31 @@ class BattleManager:
         else:
             self.phase = BATTLE_PHASE_RESULT
 
+    def get_battle_end_payload(self) -> Dict[str, Any]:
+        """protocol.md 10.6 battle_end 페이로드 생성"""
+        p1 = self.players[self.host_player_id]
+        p2 = self.players[self.guest_player_id]
+
+        # 승자에게는 행복도 +20, 패자에게는 -5 (0~100 범위 내 변동 가이드)
+        p1_h_delta = 0
+        p2_h_delta = 0
+        if self.winner_player_id == p1.player_id:
+            p1_h_delta = 20
+            p2_h_delta = -5
+        elif self.winner_player_id == p2.player_id:
+            p2_h_delta = 20
+            p1_h_delta = -5
+
+        return {
+            "battle_id": self.battle_id,
+            "winner_player_id": self.winner_player_id,
+            "reason": self.end_reason,
+            "players": [
+                {"player_id": p1.player_id, "final_hp": p1.hp, "happiness_delta": p1_h_delta},
+                {"player_id": p2.player_id, "final_hp": p2.hp, "happiness_delta": p2_h_delta},
+            ],
+        }
+
     def next_turn(self):
         """결과 확인 후 다음 턴 진행"""
         if self.phase != BATTLE_PHASE_RESULT:
