@@ -1,48 +1,98 @@
 """
-백엔드 WebSocket 서버 메인 모듈 (server.py)
-스마트폰 Unity 클라이언트와 WebSocket으로 연결하여
-ping/pong 처리 및 전체 상태(state) 동기화, 버튼 입력을 처리합니다.
+백엔드 통합 WebSocket 서버 (server.py)
+스마트폰(Unity 클라이언트) 및 라즈베리파이 물리 조작기(버튼 3개 + LED 4개)를
+게임 엔진과 한 몸으로 묶어 실시간 양방향 통신을 제공하는 통합 서버입니다.
 """
+
+import os
+import sys
+
+# 1. 라즈베리파이 OS (Debian Bookworm) lgpio 알림 파이프 권한 오류 방지
+os.environ.setdefault('LG_WD', '/tmp')
+
+# 2. 프로젝트 루트 경로 보정
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
 import asyncio
 import json
 import time
 import uuid
+import threading
 from typing import Set, Dict, Any, Optional
 
 import websockets
 
-from .config import SERVER_HOST, SERVER_PORT, PROTOCOL_VERSION, HEARTBEAT_TIMEOUT_SEC
+from backend.src.config import SERVER_HOST, SERVER_PORT, PROTOCOL_VERSION, HEARTBEAT_TIMEOUT_SEC
 from game_engine.core.engine import GameEngine
 from game_engine.core.tamagotchi import Tamagotchi
 from storage.save_manager import save_game, load_game
+from hardware.src.hardware_manager import HardwareManager
 
 
 class TamagotchiServer:
-    def __init__(self, engine: Optional[GameEngine] = None):
-        # 1. 게임 엔진 초기화
-        if engine is not None:
-            self.engine = engine
-        else:
-            pet = load_game() or Tamagotchi(name="Tama", pet_id="pet01")
-            self.engine = GameEngine(
-                tamagotchi=pet,
-                device_id="pi01",
-                on_state_change=self._broadcast_state_sync
-            )
+    def __init__(self, enable_hardware: bool = True):
+        self.enable_hardware = enable_hardware
+        self.running: bool = True
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
 
-        # 2. 연결된 클라이언트 소켓 집합
+        # 1. 저장 데이터 불러오기 또는 신규 다마고치 생성
+        pet = load_game() or Tamagotchi(name="Tama", pet_id="pet01")
+
+        # 2. 게임 엔진 초기화 (상태 변화 및 LED 명령 콜백 등록)
+        self.engine = GameEngine(
+            tamagotchi=pet,
+            device_id="pi01",
+            on_state_change=self._on_engine_state_change,
+            on_led_command=self._on_engine_led_command
+        )
+
+        # 3. 하드웨어 조작기(버튼 3개 + LED 4개) 초기화
+        self.hw: Optional[HardwareManager] = None
+        if self.enable_hardware:
+            self.hw = HardwareManager(
+                device_id="pi01",
+                on_send_event=self._on_hardware_button_event
+            )
+            # 초기 LED 상태 적용
+            initial_leds = self.engine.generate_led_command()
+            self.hw.handle_led_command(initial_leds)
+
+        # 4. 접속된 웹소켓 클라이언트(스마트폰 등) 집합
         self.clients: Set[websockets.WebSocketServerProtocol] = set()
         self.last_ping_time: float = time.time()
-        self.running: bool = True
+        self.clients_lock = threading.Lock()
 
-    def _broadcast_state_sync(self, state: Dict[str, Any]):
-        """엔진 상태 변경 시 비동기 브로드캐스트 태스크 예약"""
-        asyncio.create_task(self.broadcast_state())
+    def _on_hardware_button_event(self, event_dict: Dict[str, Any]):
+        """라즈베리파이 물리 버튼이 눌렸을 때 호출 (하드웨어 인터럽트 스레드)"""
+        payload = event_dict.get("payload", {})
+        button = payload.get("button")
+        event = payload.get("event", "press")
+        msg_id = event_dict.get("message_id")
+
+        if button:
+            print(f"🔘 [물리 버튼 입력 감지] >> Button {button}")
+            # 게임 엔진에 버튼 입력 전달
+            res = self.engine.handle_button_event(button=button, event=event, message_id=msg_id)
+            # 상태 변경 브로드캐스트는 on_state_change 콜백에 의해 비동기로 자동 전송됨
+
+    def _on_engine_state_change(self, state: Dict[str, Any]):
+        """엔진 상태가 변경되었을 때 스마트폰 클라이언트들에 브로드캐스트"""
+        if self.loop and self.loop.is_running():
+            asyncio.run_coroutine_threadsafe(self.broadcast_state(), self.loop)
+
+    def _on_engine_led_command(self, led_cmd: Dict[str, Any]):
+        """엔진에서 LED 명령이 생성되면 물리 하드웨어 LED에 반영"""
+        if self.hw:
+            self.hw.handle_led_command(led_cmd)
 
     async def broadcast_state(self):
-        """모든 접속 클라이언트에 state 메시지 전송"""
-        if not self.clients:
+        """모든 접속된 스마트폰 클라이언트에 state JSON 메시지 전송"""
+        with self.clients_lock:
+            client_list = list(self.clients)
+
+        if not client_list:
             return
 
         state = self.engine.get_state()
@@ -56,12 +106,12 @@ class TamagotchiServer:
         }
         raw_msg = json.dumps(message)
         await asyncio.gather(
-            *[client.send(raw_msg) for client in self.clients],
+            *[client.send(raw_msg) for client in client_list],
             return_exceptions=True
         )
 
     async def handle_message(self, websocket: websockets.WebSocketServerProtocol, message_str: str):
-        """수신된 JSON 메시지 파싱 및 처리"""
+        """스마트폰 클라이언트로부터 수신된 JSON 패킷 파싱 및 처리"""
         try:
             data = json.loads(message_str)
         except Exception:
@@ -73,7 +123,7 @@ class TamagotchiServer:
         msg_id = data.get("message_id", f"msg-{uuid.uuid4().hex[:6]}")
         payload = data.get("payload", {})
 
-        # 1. Ping / Pong
+        # 1. Ping / Pong (Heartbeat)
         if msg_type == "ping":
             self.last_ping_time = time.time()
             self.engine.set_connection_status(True)
@@ -83,12 +133,16 @@ class TamagotchiServer:
                 "message_id": f"server-pong-{uuid.uuid4().hex[:6]}",
                 "device_id": self.engine.device_id,
                 "timestamp": time.time(),
-                "payload": {"reply_to": msg_id, "battery": {"available": False, "percentage": None}}
+                "payload": {
+                    "reply_to": msg_id,
+                    "battery": {"available": False, "percentage": None}
+                }
             }
             await websocket.send(json.dumps(pong_msg))
 
         # 2. 전체 상태 요청 (state_request)
         elif msg_type == "state_request":
+            print(f"📥 [요청: state_request] 클라이언트에 전체 상태 전송")
             state_msg = {
                 "protocol_version": PROTOCOL_VERSION,
                 "type": "state",
@@ -99,10 +153,11 @@ class TamagotchiServer:
             }
             await websocket.send(json.dumps(state_msg))
 
-        # 3. 버튼 입력 (button_event)
+        # 3. 화면 가상 버튼 터치 (button_event)
         elif msg_type == "button_event":
             btn = payload.get("button")
             evt = payload.get("event", "press")
+            print(f"📱 [스마트폰 화면 입력] >> Button {btn}")
             res = self.engine.handle_button_event(button=btn, event=evt, message_id=msg_id)
             ack_msg = {
                 "protocol_version": PROTOCOL_VERSION,
@@ -115,9 +170,10 @@ class TamagotchiServer:
             await websocket.send(json.dumps(ack_msg))
 
     async def client_handler(self, websocket: websockets.WebSocketServerProtocol):
-        """클라이언트 개별 연결 생명주기 관리"""
-        self.clients.add(websocket)
-        print(f"[접속] 새로운 클라이언트 연결됨: {websocket.remote_address}")
+        """개별 스마트폰 클라이언트 연결 관리"""
+        with self.clients_lock:
+            self.clients.add(websocket)
+        print(f"\n🎉 [접속 성공] 스마트폰 클라이언트 연결됨! (IP: {websocket.remote_address})")
         self.engine.set_connection_status(True)
 
         try:
@@ -126,8 +182,9 @@ class TamagotchiServer:
         except websockets.exceptions.ConnectionClosed:
             pass
         finally:
-            self.clients.remove(websocket)
-            print(f"[해제] 클라이언트 연결 종료: {websocket.remote_address}")
+            with self.clients_lock:
+                self.clients.remove(websocket)
+            print(f"\n⚠️ [연결 해제] 스마트폰 클라이언트 종료됨 (IP: {websocket.remote_address})")
             if not self.clients:
                 self.engine.set_connection_status(False)
 
@@ -135,12 +192,13 @@ class TamagotchiServer:
         """1초 주기로 ping 수신 여부를 검사하여 연결 끊김 감지"""
         while self.running:
             await asyncio.sleep(1.0)
-            if self.clients and (time.time() - self.last_ping_time > HEARTBEAT_TIMEOUT_SEC):
-                # 3초 이상 무응답 시 연결 끊김 처리
-                self.engine.set_connection_status(False)
+            if self.clients:
+                if time.time() - self.last_ping_time > HEARTBEAT_TIMEOUT_SEC:
+                    # 3초 이상 ping 무응답 시 연결 끊김 처리 ➔ 물리 LED 깜빡임 전환
+                    self.engine.set_connection_status(False)
 
     async def tick_loop(self):
-        """엔진 시간 경과 주기적 업데이트 및 자동 저장"""
+        """엔진 시간 경과 주기적 틱 및 15초 자동 세이브"""
         save_counter = 0
         while self.running:
             await asyncio.sleep(1.0)
@@ -152,18 +210,24 @@ class TamagotchiServer:
                 save_game(self.engine.tamagotchi)
 
     async def start(self):
-        """서버 시작"""
-        print("=" * 60)
-        print(f" 🚀 다마고치 WebSocket 서버 실행 중...")
-        print(f"  - 주소 : ws://{SERVER_HOST}:{SERVER_PORT}")
-        print("=" * 60)
+        """통합 WebSocket 서버 시작"""
+        self.loop = asyncio.get_running_loop()
+
+        print("=" * 65)
+        print(" 🐣 라즈베리파이 다마고치 통합 WebSocket 서버 가동")
+        print("=" * 65)
+        print(f"  - WebSocket 주소 : ws://{SERVER_HOST}:{SERVER_PORT}")
+        print(f"  - 하드웨어 조작기: {'연결 활성화 (버튼/LED)' if self.hw else '비활성화'}")
+        print(f"  - 캐릭터 이름    : {self.engine.tamagotchi.name}")
+        print("=" * 65)
+        print("  스마트폰(Unity 앱) 또는 가상 클라이언트 접속을 기다리는 중입니다...\n")
 
         server = await websockets.serve(self.client_handler, SERVER_HOST, SERVER_PORT)
         watcher_task = asyncio.create_task(self.heartbeat_watcher())
         tick_task = asyncio.create_task(self.tick_loop())
 
         try:
-            await asyncio.Future()  # 무한 대기
+            await asyncio.Future()  # 무한 실행 대기
         except asyncio.CancelledError:
             pass
         finally:
@@ -171,16 +235,18 @@ class TamagotchiServer:
             server.close()
             await server.wait_closed()
             save_game(self.engine.tamagotchi)
-            print("[INFO] 서버가 안전하게 종료되었습니다.")
+            if self.hw:
+                self.hw.cleanup()
+            print("[INFO] 서버와 하드웨어가 안전하게 정리되었습니다.")
 
 
-def main():
-    server = TamagotchiServer()
+def run_server():
+    server = TamagotchiServer(enable_hardware=True)
     try:
         asyncio.run(server.start())
     except KeyboardInterrupt:
-        print("\n[INFO] 사용자에 의해 서버를 종료합니다.")
+        print("\n\n[INFO] 사용자에 의해 서버를 종료합니다.")
 
 
 if __name__ == "__main__":
-    main()
+    run_server()
