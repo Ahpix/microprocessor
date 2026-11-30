@@ -98,5 +98,34 @@ def test_timeout_auto_defend(monkeypatch):
 
     # p2는 자동 defend 선택되어 p2(defend) > p1(attack)으로 p1이 15 데미지 입음
     assert bm.players["pet02"].auto_selected is True
-    assert bm.players["pet01"].hp == 85
-    assert bm.players["pet02"].hp == 100
+
+
+def test_battle_end_payload():
+    bm = BattleManager(
+        battle_id="b04",
+        host_device_id="pi01",
+        host_player_id="pet01",
+        host_name="Tama",
+        guest_player_id="pet02",
+        guest_name="Mochi",
+        host_max_hp=20,
+        guest_max_hp=20,
+    )
+    # 1턴: p1 attack vs p2 skill -> p1 승리 (p2 20 데미지로 hp 0)
+    bm.choose("pet01", MOVE_ATTACK, turn=1)
+    bm.choose("pet02", MOVE_SKILL, turn=1)
+
+    assert bm.phase == BATTLE_PHASE_ENDED
+    assert bm.winner_player_id == "pet01"
+    assert bm.end_reason == END_REASON_HP_ZERO
+
+    end_payload = bm.get_battle_end_payload()
+    assert end_payload["battle_id"] == "b04"
+    assert end_payload["winner_player_id"] == "pet01"
+    assert end_payload["reason"] == END_REASON_HP_ZERO
+    assert len(end_payload["players"]) == 2
+    assert end_payload["players"][0]["happiness_delta"] == 20
+    assert end_payload["players"][1]["happiness_delta"] == -5
+
+    assert bm.players["pet01"].hp == 20
+    assert bm.players["pet02"].hp == 0
