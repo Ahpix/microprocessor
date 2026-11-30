@@ -10,6 +10,9 @@ class Tamagotchi:
     SATIETY_DECAY = 5   # 시간당 포만감 감소량
     HAPPINESS_DECAY = 2 # 시간당 행복도 감소량
 
+    # 최대 오프라인 경과 반영 시간 (docs/protocol.md 145행 준수: 미접속 시 돌연사 방지)
+    MAX_OFFLINE_HOURS = 2.0
+
     # 행동에 따른 능력치 변화
     FEED_AMOUNT = 30
 
@@ -51,7 +54,7 @@ class Tamagotchi:
             self.is_sleeping = False
             self.sleep_end_time = None
 
-    def _update_stats(self):
+    def _update_stats(self, max_hours: Optional[float] = None):
         """시간 경과에 따른 상태 갱신 (프로토콜 규칙 준수)"""
         if not self.is_alive:
             return
@@ -63,6 +66,9 @@ class Tamagotchi:
             return
 
         elapsed_hours = elapsed / 3600.0
+        if max_hours is not None:
+            elapsed_hours = min(elapsed_hours, max_hours)
+            elapsed = elapsed_hours * 3600.0
 
         self.satiety = self._clamp(
             self.satiety - self.SATIETY_DECAY * elapsed_hours
@@ -228,7 +234,8 @@ class Tamagotchi:
         tama.sleep_end_time = data.get("sleep_end_time", None)
         tama.last_update = float(data.get("last_update", time.time()))
 
-        # 불러온 시점의 오프라인 시간 경과 반영
-        tama._update_stats()
+        # 불러온 시점의 오프라인 시간 경과 반영 (최대 MAX_OFFLINE_HOURS로 제한하여 돌연사 방지)
+        tama._update_stats(max_hours=cls.MAX_OFFLINE_HOURS)
+        tama.last_update = time.time()
 
         return tama

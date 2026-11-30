@@ -5,7 +5,9 @@ from typing import Optional
 from game_engine.core.tamagotchi import Tamagotchi
 
 
-SAVE_PATH = "data/save.json"
+# 프로젝트 루트 디렉터리 기준 data/save.json 절대 경로 고정
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SAVE_PATH = os.path.join(BASE_DIR, "data", "save.json")
 
 
 def has_save() -> bool:
