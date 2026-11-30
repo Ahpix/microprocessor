@@ -22,6 +22,8 @@ from game_engine.core.constants import (
     MOVE_ATTACK,
     MOVE_DEFEND,
     MOVE_SKILL,
+    BATTLE_PHASE_RESULT,
+    BATTLE_PHASE_ENDED,
 )
 
 if TYPE_CHECKING:
@@ -152,7 +154,7 @@ class GameEngine:
         주기적 엔진 틱 (1초 주기 호출 권장)
         - 시간 경과 감쇄 반영
         - 수면 자동 기상 확인
-        - 배틀 5초 타임아웃 검사
+        - 배틀 선택 마감 및 결과 표시 종료 처리
         """
         with self.lock:
             was_sleeping = self.tamagotchi.is_sleeping
@@ -165,10 +167,18 @@ class GameEngine:
                 self._mark_state_changed()
                 return
 
-            # 배틀 타임아웃 검사
-            if self.battle_manager and self.mode == MODE_BATTLE:
-                if self.battle_manager.check_timeout():
+            battle = self.battle_manager
+            if self.mode != MODE_BATTLE or battle is None:
+                return
+
+            if battle.check_timeout():
+                self._mark_state_changed()
+            elif battle.result_display_finished():
+                if battle.phase == BATTLE_PHASE_RESULT:
+                    battle.next_turn()
                     self._mark_state_changed()
+                elif battle.phase == BATTLE_PHASE_ENDED:
+                    self.end_battle()
 
     def handle_button_event(self, button: str, event: str = "press", message_id: Optional[str] = None) -> Dict[str, Any]:
         """

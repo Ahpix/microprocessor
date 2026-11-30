@@ -10,6 +10,7 @@ from game_engine.core.constants import (
     DEFAULT_MAX_HP,
     DEFAULT_MAX_TURNS,
     SELECTION_TIMEOUT_SECONDS,
+    BATTLE_RESULT_DISPLAY_SECONDS,
     MOVE_ATTACK,
     MOVE_DEFEND,
     MOVE_SKILL,
@@ -93,6 +94,7 @@ class BattleManager:
 
         # 마지막 턴 결과 캐시 (protocol.md 10.5 result)
         self.last_turn_result: Optional[Dict[str, Any]] = None
+        self._result_display_until: Optional[float] = None
 
     def choose(self, player_id: str, move: str, turn: int) -> Dict[str, Any]:
         """
@@ -248,6 +250,15 @@ class BattleManager:
         else:
             self.phase = BATTLE_PHASE_RESULT
 
+        self._result_display_until = time.monotonic() + BATTLE_RESULT_DISPLAY_SECONDS
+
+    def result_display_finished(self) -> bool:
+        """턴 결과 또는 최종 결과를 표시할 시간이 지났는지 확인"""
+        return (
+            self._result_display_until is not None
+            and time.monotonic() >= self._result_display_until
+        )
+
     def get_battle_end_payload(self) -> Dict[str, Any]:
         """protocol.md 10.6 battle_end 페이로드 생성"""
         p1 = self.players[self.host_player_id]
@@ -280,6 +291,7 @@ class BattleManager:
 
         self.turn += 1
         self.phase = BATTLE_PHASE_CHOOSING
+        self._result_display_until = None
 
         for p in self.players.values():
             p.has_chosen = False

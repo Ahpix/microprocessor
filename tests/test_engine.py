@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 from game_engine.core.tamagotchi import Tamagotchi
 from game_engine.core.engine import GameEngine
@@ -12,6 +14,11 @@ from game_engine.core.constants import (
     BUTTON_A,
     BUTTON_B,
     BUTTON_C,
+    BATTLE_PHASE_CHOOSING,
+    BATTLE_PHASE_ENDED,
+    BATTLE_PHASE_RESULT,
+    MOVE_DEFEND,
+    MOVE_SKILL,
 )
 from game_engine.battle.battle_manager import BattleManager
 
@@ -114,3 +121,77 @@ def test_duplicate_message_id_rejection():
     # 같은 message_id로 재전송 시 duplicate 반환 및 중복 적용 차단
     res2 = engine.handle_button_event(BUTTON_A, message_id=msg_id)
     assert res2["status"] == "duplicate"
+
+
+@pytest.fixture
+def battle_clock(monkeypatch):
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(
+        "game_engine.battle.battle_manager.time",
+        SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.now),
+    )
+    return clock
+
+
+@pytest.fixture
+def battle(battle_clock):
+    return BattleManager("b01", "pi01", "pet01", "Tama", "pet02", "Mochi")
+
+
+@pytest.mark.parametrize("use_timeout", [False, True])
+def test_battle_advances_after_showing_turn_result(battle, battle_clock, use_timeout):
+    updates = []
+    engine = GameEngine(on_state_change=updates.append)
+    engine.start_battle(battle)
+
+    if use_timeout:
+        engine.handle_button_event(BUTTON_A)
+        battle_clock.now = battle.deadline_mono
+        engine.update_tick()
+        assert battle.last_turn_result["players"][1]["auto_selected"] is True
+    else:
+        assert battle.choose("pet02", MOVE_SKILL, turn=1)["success"] is True
+        engine.handle_button_event(BUTTON_A)
+
+    assert updates[-1]["battle"]["phase"] == BATTLE_PHASE_RESULT
+    assert updates[-1]["battle"]["turn"] == 1
+
+    result_deadline = battle_clock.now + 3
+    battle_clock.now = result_deadline - 0.5
+    engine.update_tick()
+    assert engine.get_state()["battle"]["phase"] == BATTLE_PHASE_RESULT
+
+    battle_clock.now = result_deadline
+    engine.update_tick()
+    state = updates[-1]["battle"]
+    assert state["phase"] == BATTLE_PHASE_CHOOSING
+    assert state["turn"] == 2
+    assert state["deadline"] == battle_clock.now + battle.selection_timeout_seconds
+    assert all(not player["has_chosen"] for player in state["players"])
+
+    engine.handle_button_event(BUTTON_B)
+    assert battle.players["pet01"].current_move == MOVE_DEFEND
+
+
+def test_battle_returns_home_after_showing_final_result(battle, battle_clock):
+    battle.players["pet02"].hp = 20
+    updates = []
+    engine = GameEngine(on_state_change=updates.append)
+    engine.start_battle(battle)
+    assert battle.choose("pet02", MOVE_SKILL, turn=1)["success"] is True
+    engine.handle_button_event(BUTTON_A)
+
+    state = updates[-1]
+    assert state["ui"]["mode"] == MODE_BATTLE
+    assert state["battle"]["phase"] == BATTLE_PHASE_ENDED
+    assert state["battle"]["winner_player_id"] == "pet01"
+
+    result_deadline = battle_clock.now + 3
+    battle_clock.now = result_deadline - 0.5
+    engine.update_tick()
+    assert engine.get_state()["battle"]["phase"] == BATTLE_PHASE_ENDED
+
+    battle_clock.now = result_deadline
+    engine.update_tick()
+    assert updates[-1]["ui"] == {"mode": MODE_HOME, "selected_menu": MENU_FEED}
+    assert updates[-1]["battle"] is None
