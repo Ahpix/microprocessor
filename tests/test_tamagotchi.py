@@ -1,10 +1,17 @@
-import time
+from types import SimpleNamespace
+
 import pytest
 from game_engine.core.tamagotchi import Tamagotchi
 
 
-def test_feed():
-    tama = Tamagotchi("Tama")
+@pytest.fixture
+def tama_at_fixed_time(monkeypatch):
+    monkeypatch.setattr("game_engine.core.tamagotchi.time", SimpleNamespace(time=lambda: 1000.0))
+    return Tamagotchi("Tama")
+
+
+def test_feed(tama_at_fixed_time):
+    tama = tama_at_fixed_time
     tama.satiety = 50
 
     result = tama.feed()
@@ -13,8 +20,8 @@ def test_feed():
     assert tama.satiety == 80
 
 
-def test_play():
-    tama = Tamagotchi("Tama")
+def test_play(tama_at_fixed_time):
+    tama = tama_at_fixed_time
 
     tama.play()
 
@@ -58,8 +65,8 @@ def test_dead_pet_behavior():
     assert tama.sleep() is False
 
 
-def test_battle_profile():
-    tama = Tamagotchi("Tama")
+def test_battle_profile(tama_at_fixed_time):
+    tama = tama_at_fixed_time
 
     profile = tama.get_battle_profile()
 
