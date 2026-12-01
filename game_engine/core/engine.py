@@ -67,7 +67,7 @@ class GameEngine:
         self.is_connected = True
 
         # 최근 처리한 message_id 캐시 (중복 방지: protocol.md 9절 최소 60초)
-        self._processed_message_ids: Dict[str, float] = {}
+        self._processed_message_ids: Dict[str, tuple[float, Optional[Dict[str, Any]]]] = {}
 
         # 이벤트 콜백
         self.on_state_change = on_state_change
@@ -168,7 +168,19 @@ class GameEngine:
                 return
 
             battle = self.battle_manager
-            if self.mode != MODE_BATTLE or battle is None:
+            if battle is None:
+                return
+
+            if self.mode == MODE_MINI_GAME:
+                if battle.mini_game.check_timeout():
+                    self._mark_state_changed()
+                elif battle.mini_game.result_display_finished():
+                    battle.finish_mini_game()
+                    self.mode = MODE_BATTLE
+                    self._mark_state_changed()
+                return
+
+            if self.mode != MODE_BATTLE:
                 return
 
             if battle.check_timeout():
@@ -197,15 +209,27 @@ class GameEngine:
             if message_id:
                 # 60초 초과된 과거 캐시 정리
                 self._processed_message_ids = {
-                    mid: ts for mid, ts in self._processed_message_ids.items() if now - ts < 60.0
+                    mid: entry for mid, entry in self._processed_message_ids.items() if now - entry[0] < 60.0
                 }
-                if message_id in self._processed_message_ids:
-                    return {"status": "duplicate", "message": "Duplicate request"}
-                self._processed_message_ids[message_id] = now
+                previous = self._processed_message_ids.get(message_id)
+                if previous is not None:
+                    return previous[1] or {"status": "duplicate", "message": "Duplicate request"}
+                self._processed_message_ids[message_id] = (now, None)
 
             # 사망 캐릭터 가드 (protocol.md 4절: 사망한 캐릭터의 일반 육성·배틀 입력 거절)
             if not self.tamagotchi.is_alive:
                 return {"status": "error", "code": "INVALID_STATE", "message": "Pet is not alive"}
+
+            if self.mode == MODE_MINI_GAME:
+                battle = self.battle_manager
+                mini_game = battle.mini_game
+                result = self._apply_mini_game_input(
+                    mini_game, battle.host_player_id,
+                    mini_game.next_index[battle.host_player_id], button,
+                )
+                if message_id and result["status"] == "error":
+                    self._processed_message_ids[message_id] = (now, result)
+                return result
 
             # 모드별 입력 처리
             changed = False
@@ -215,8 +239,6 @@ class GameEngine:
                 changed = self._handle_button_sleep(button)
             elif self.mode == MODE_BATTLE:
                 changed = self._handle_button_battle(button)
-            elif self.mode == MODE_MINI_GAME:
-                changed = False
 
             if changed:
                 self._mark_state_changed()
@@ -289,11 +311,37 @@ class GameEngine:
 
     # ===== 배틀 생명주기 관리 =====
 
+    def handle_mini_game_input(self, battle_id, mini_game_id, player_id, input_index, button, message_id):
+        """게스트 입력을 GPIO 입력과 동일한 미니게임에 적용한다."""
+        with self.lock:
+            battle = self.battle_manager
+            if (self.mode != MODE_MINI_GAME or battle is None or battle.battle_id != battle_id
+                    or battle.mini_game.mini_game_id != mini_game_id):
+                return {"status": "error", "code": "STALE_TURN", "message": "No matching mini-game"}
+            return self._apply_mini_game_input(battle.mini_game, player_id, input_index, button, message_id)
+
+    def _apply_mini_game_input(self, mini_game, player_id, input_index, button, message_id=None):
+        previous_reason = mini_game.reason
+        result = mini_game.press(player_id, input_index, button, message_id)
+        if result["status"] == "accepted" or mini_game.reason != previous_reason:
+            self._mark_state_changed()
+        return result
+
+    def handle_battle_choice(self, battle_id, player_id, move, turn):
+        with self.lock:
+            battle = self.battle_manager
+            if battle is None or battle.battle_id != battle_id:
+                return {"success": False, "error_code": "INVALID_STATE", "message": "No active battle"}
+            result = battle.choose(player_id, move, turn)
+            if result["success"]:
+                self._mark_state_changed()
+            return result
+
     def start_battle(self, battle_manager: BattleManager):
         """배틀 시작 및 모드 전환"""
         with self.lock:
             self.battle_manager = battle_manager
-            self.mode = MODE_BATTLE
+            self.mode = MODE_MINI_GAME if battle_manager.mini_game is not None else MODE_BATTLE
             self.selected_menu = None
             self._mark_state_changed()
 

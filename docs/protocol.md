@@ -513,6 +513,10 @@ mini_game 결과 payload:
 
 v1은 호스트 수신 순서로 판정하므로 네트워크 지연에 따른 공정성을 보장하지 않는다. 미니게임은 표시용 승패만 정하고 배틀 보너스는 적용하지 않는다. 선공·스킬 보너스는 팀 규칙 확정 후 추가한다.
 
+대전을 수락한 뒤 미니게임은 10초 동안 진행한다. 호스트의 GPIO 또는 화면은 기존 `button_event`로 입력하고, 게스트는 수락받은 연결로 `mini_game_input`을 전송한다. 결과를 3초 동안 유지한 뒤 배틀 1턴의 5초 제한을 시작한다.
+
+미니게임 도중 `ui.mode`와 `battle.phase`는 `mini_game`이다. `state.battle.mini_game`에는 진행을 다시 그릴 수 있도록 시작 필드와 `deadline`(Unix 초), `players`(참가자별 `player_id`, `next_input_index`)가 포함된다. 결과 상태에서는 `phase`가 `result`이고 `winner_player_id`와 `reason`이 추가된다. 배틀의 선택 단계가 열리면 이 객체를 생략한다.
+
 ## 11. 권장 구현 순서
 
 1. 현재 캐릭터 JSON을 pet 필드 구조에 맞추고 state 전송.

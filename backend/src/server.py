@@ -64,6 +64,11 @@ class TamagotchiServer:
         self.clients: Set[websockets.WebSocketServerProtocol] = set()
         self.last_ping_time: float = time.time()
         self.clients_lock = threading.Lock()
+        self._broadcast_lock = asyncio.Lock()
+        self._invite_lock = asyncio.Lock()
+        self._guest_connection = None
+        self._guest_player_id = None
+        self._last_mini_game_event = None
 
     def _on_hardware_button_event(self, event_dict: Dict[str, Any]):
         """라즈베리파이 물리 버튼이 눌렸을 때 호출 (하드웨어 인터럽트 스레드)"""
@@ -81,35 +86,52 @@ class TamagotchiServer:
     def _on_engine_state_change(self, state: Dict[str, Any]):
         """엔진 상태가 변경되었을 때 스마트폰 클라이언트들에 브로드캐스트"""
         if self.loop and self.loop.is_running():
-            asyncio.run_coroutine_threadsafe(self.broadcast_state(), self.loop)
+            asyncio.run_coroutine_threadsafe(self.broadcast_state(state), self.loop)
 
     def _on_engine_led_command(self, led_cmd: Dict[str, Any]):
         """엔진에서 LED 명령이 생성되면 물리 하드웨어 LED에 반영"""
         if self.hw:
             self.hw.handle_led_command(led_cmd)
 
-    async def broadcast_state(self):
-        """모든 접속된 스마트폰 클라이언트에 state JSON 메시지 전송"""
-        with self.clients_lock:
-            client_list = list(self.clients)
-
-        if not client_list:
-            return
-
-        state = self.engine.get_state()
-        message = {
+    def _message(self, kind, payload):
+        return json.dumps({
             "protocol_version": PROTOCOL_VERSION,
-            "type": "state",
-            "message_id": f"server-state-{uuid.uuid4().hex[:8]}",
+            "type": kind,
+            "message_id": f"server-{kind}-{uuid.uuid4().hex}",
             "device_id": self.engine.device_id,
             "timestamp": time.time(),
-            "payload": state
-        }
-        raw_msg = json.dumps(message)
+            "payload": payload,
+        })
+
+    async def _broadcast(self, clients, kind, payload):
+        message = self._message(kind, payload)
         await asyncio.gather(
-            *[client.send(raw_msg) for client in client_list],
-            return_exceptions=True
+            *(client.send(message) for client in clients), return_exceptions=True,
         )
+
+    async def broadcast_state(self, state):
+        """엔진에서 캡처한 상태와 미니게임 이벤트를 생성 순서대로 전송한다."""
+        async with self._broadcast_lock:
+            with self.clients_lock:
+                clients = list(self.clients)
+            if not clients:
+                return
+
+            mini_game = (state["battle"] or {}).get("mini_game")
+            if mini_game is not None:
+                phase = mini_game["phase"]
+                event_key = mini_game["mini_game_id"], phase
+                if event_key != self._last_mini_game_event:
+                    fields = ("sequence", "timeout_seconds") if phase == "start" else ("winner_player_id", "reason")
+                    payload = {key: mini_game[key] for key in ("battle_id", "mini_game_id", "phase", *fields)}
+                    self._last_mini_game_event = event_key
+                    await self._broadcast(clients, "mini_game", payload)
+            await self._broadcast(clients, "state", state)
+
+    async def _error(self, websocket, message_id, code, message):
+        await websocket.send(self._message("error", {
+            "reply_to": message_id, "code": code, "message": message,
+        }))
 
     async def handle_message(self, websocket: websockets.WebSocketServerProtocol, message_str: str):
         """스마트폰 클라이언트로부터 수신된 JSON 패킷 파싱 및 처리"""
@@ -120,9 +142,16 @@ class TamagotchiServer:
             await websocket.send(json.dumps(err))
             return
 
+        if not isinstance(data, dict) or not isinstance(data.get("payload", {}), dict):
+            await self._error(websocket, None, "INVALID_PAYLOAD", "Expected JSON objects")
+            return
+
         msg_type = data.get("type")
         msg_id = data.get("message_id", f"msg-{uuid.uuid4().hex[:6]}")
         payload = data.get("payload", {})
+        if not isinstance(msg_id, str) or not msg_id:
+            await self._error(websocket, None, "INVALID_PAYLOAD", "Expected a message ID")
+            return
 
         # 1. Ping / Pong (Heartbeat)
         if msg_type == "ping":
@@ -156,6 +185,9 @@ class TamagotchiServer:
 
         # 3. 화면 가상 버튼 터치 (button_event)
         elif msg_type == "button_event":
+            if websocket is self._guest_connection and self.engine.battle_manager is not None:
+                await self._error(websocket, msg_id, "NOT_AUTHORIZED", "Use guest battle input messages")
+                return
             btn = payload.get("button")
             evt = payload.get("event", "press")
             print(f"📱 [스마트폰 화면 입력] >> Button {btn}")
@@ -166,85 +198,67 @@ class TamagotchiServer:
                 "message_id": f"server-ack-{uuid.uuid4().hex[:6]}",
                 "device_id": self.engine.device_id,
                 "timestamp": time.time(),
-                "payload": res
+                "payload": {"reply_to": msg_id, **res}
             }
             await websocket.send(json.dumps(ack_msg))
 
         # 4. 배틀 신청 수신 (battle_invite - 게스트 ➔ 호스트)
         elif msg_type == "battle_invite":
-            guest_id = payload.get("player_id", "guest_pet")
-            guest_name = payload.get("name", "도전자")
-            print(f"⚔️ [배틀 신청 접수] 도전자: {guest_name} ({guest_id})")
+            async with self._invite_lock:
+                host = self.engine.tamagotchi
+                guest_id = payload.get("player_id")
+                guest_name = payload.get("name")
+                if (not isinstance(guest_id, str) or not guest_id or guest_id == host.pet_id
+                        or not isinstance(guest_name, str) or not guest_name):
+                    await self._error(websocket, msg_id, "INVALID_PAYLOAD", "Expected a distinct guest player ID and name")
+                    return
+                if self.engine.battle_manager is not None or not host.is_alive or host.is_sleeping:
+                    await self._error(websocket, msg_id, "INVALID_STATE", "Host pet cannot battle right now")
+                    return
 
-            # 호스트 캐릭터 검증
-            if not self.engine.tamagotchi.is_alive or self.engine.tamagotchi.is_sleeping:
-                err_msg = {
-                    "protocol_version": PROTOCOL_VERSION,
-                    "type": "error",
-                    "message_id": f"server-err-{uuid.uuid4().hex[:6]}",
-                    "device_id": self.engine.device_id,
-                    "timestamp": time.time(),
-                    "payload": {"code": "INVALID_STATE", "message": "Host pet cannot battle right now"}
-                }
-                await websocket.send(json.dumps(err_msg))
-                return
-
-            battle_id = f"battle-{uuid.uuid4().hex[:6]}"
-            bm = BattleManager(
-                battle_id=battle_id,
-                host_device_id=self.engine.device_id,
-                host_player_id=self.engine.tamagotchi.pet_id,
-                host_name=self.engine.tamagotchi.name,
-                guest_player_id=guest_id,
-                guest_name=guest_name
-            )
-            self.engine.start_battle(bm)
-
-            accept_msg = {
-                "protocol_version": PROTOCOL_VERSION,
-                "type": "accept",
-                "message_id": f"server-accept-{uuid.uuid4().hex[:6]}",
-                "device_id": self.engine.device_id,
-                "timestamp": time.time(),
-                "payload": {
+                battle_id = f"battle-{uuid.uuid4().hex}"
+                await websocket.send(self._message("accept", {
                     "reply_to": msg_id,
                     "battle_id": battle_id,
-                    "host_player_id": self.engine.tamagotchi.pet_id,
-                    "guest_player_id": guest_id
-                }
-            }
-            await websocket.send(json.dumps(accept_msg))
+                    "host_player_id": host.pet_id,
+                    "guest_player_id": guest_id,
+                }))
+                self._guest_connection = websocket
+                self._guest_player_id = guest_id
+                self.engine.start_battle(BattleManager(
+                    battle_id, self.engine.device_id, host.pet_id, host.name,
+                    guest_id, guest_name, with_mini_game=True,
+                ))
+
+        elif msg_type == "mini_game_input":
+            if websocket is not self._guest_connection or payload.get("player_id") != self._guest_player_id:
+                await self._error(websocket, msg_id, "NOT_AUTHORIZED", "Only the invited guest can send this input")
+                return
+            result = self.engine.handle_mini_game_input(
+                payload.get("battle_id"), payload.get("mini_game_id"), self._guest_player_id,
+                payload.get("input_index"), payload.get("button"), msg_id,
+            )
+            if result["status"] == "error":
+                await self._error(websocket, msg_id, result["code"], result["message"])
+            else:
+                await websocket.send(self._message("ack", {"reply_to": msg_id, "status": result["status"]}))
 
         # 5. 배틀 선택 (choose - protocol.md 10.4)
         elif msg_type == "choose":
-            b_id = payload.get("battle_id")
-            p_id = payload.get("player_id")
-            turn = payload.get("turn")
-            move = payload.get("move")
-
-            if not self.engine.battle_manager or self.engine.battle_manager.battle_id != b_id:
-                err_msg = {
-                    "protocol_version": PROTOCOL_VERSION,
-                    "type": "error",
-                    "message_id": f"server-err-{uuid.uuid4().hex[:6]}",
-                    "device_id": self.engine.device_id,
-                    "timestamp": time.time(),
-                    "payload": {"code": "INVALID_STATE", "message": "No active battle"}
-                }
-                await websocket.send(json.dumps(err_msg))
+            if websocket is not self._guest_connection or payload.get("player_id") != self._guest_player_id:
+                await self._error(websocket, msg_id, "NOT_AUTHORIZED", "Only the invited guest can choose")
                 return
-
-            res = self.engine.battle_manager.choose(player_id=p_id, move=move, turn=turn)
-            ack_msg = {
-                "protocol_version": PROTOCOL_VERSION,
-                "type": "ack" if res.get("success") else "error",
-                "message_id": f"server-ack-{uuid.uuid4().hex[:6]}",
-                "device_id": self.engine.device_id,
-                "timestamp": time.time(),
-                "payload": res
-            }
-            await websocket.send(json.dumps(ack_msg))
-            self.engine._mark_state_changed()
+            move = payload.get("move")
+            if not isinstance(move, str):
+                await self._error(websocket, msg_id, "INVALID_PAYLOAD", "Expected a battle move")
+                return
+            res = self.engine.handle_battle_choice(
+                payload.get("battle_id"), self._guest_player_id, move, payload.get("turn"),
+            )
+            if res["success"]:
+                await websocket.send(self._message("ack", {"reply_to": msg_id, "status": "accepted", **res}))
+            else:
+                await websocket.send(self._message("error", {"reply_to": msg_id, "code": res["error_code"], **res}))
 
     async def client_handler(self, websocket: websockets.WebSocketServerProtocol):
         """개별 스마트폰 클라이언트 연결 관리"""
