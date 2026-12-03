@@ -69,6 +69,7 @@ class TamagotchiServer:
         self._guest_connection = None
         self._guest_player_id = None
         self._last_mini_game_event = None
+        self._last_battle_end_id = None
 
     def _on_hardware_button_event(self, event_dict: Dict[str, Any]):
         """라즈베리파이 물리 버튼이 눌렸을 때 호출 (하드웨어 인터럽트 스레드)"""
@@ -117,7 +118,8 @@ class TamagotchiServer:
             if not clients:
                 return
 
-            mini_game = (state["battle"] or {}).get("mini_game")
+            battle = state.get("battle")
+            mini_game = (battle or {}).get("mini_game")
             if mini_game is not None:
                 phase = mini_game["phase"]
                 event_key = mini_game["mini_game_id"], phase
@@ -126,7 +128,22 @@ class TamagotchiServer:
                     payload = {key: mini_game[key] for key in ("battle_id", "mini_game_id", "phase", *fields)}
                     self._last_mini_game_event = event_key
                     await self._broadcast(clients, "mini_game", payload)
+
+            if battle is None:
+                self._guest_connection = None
+                self._guest_player_id = None
+                end_payload = self.engine.last_battle_end_payload
+                if end_payload is not None and end_payload.get("battle_id") != self._last_battle_end_id:
+                    self._last_battle_end_id = end_payload.get("battle_id")
+                    await self._broadcast(clients, "battle_end", end_payload)
+
             await self._broadcast(clients, "state", state)
+
+            if battle is not None and battle.get("phase") == "ended":
+                bm = self.engine.battle_manager
+                if bm is not None and bm.battle_id == battle.get("battle_id") and bm.battle_id != self._last_battle_end_id:
+                    self._last_battle_end_id = bm.battle_id
+                    await self._broadcast(clients, "battle_end", bm.get_battle_end_payload())
 
     async def _error(self, websocket, message_id, code, message):
         await websocket.send(self._message("error", {
@@ -274,8 +291,14 @@ class TamagotchiServer:
             pass
         finally:
             with self.clients_lock:
-                self.clients.remove(websocket)
+                self.clients.discard(websocket)
             print(f"\n⚠️ [연결 해제] 스마트폰 클라이언트 종료됨 (IP: {websocket.remote_address})")
+            if websocket is self._guest_connection:
+                self._guest_connection = None
+                self._guest_player_id = None
+                if self.engine.battle_manager is not None:
+                    print("⚠️ [배틀 중단] 게스트 연결 해제로 진행 중인 배틀을 무효 종료합니다.")
+                    self.engine.abort_battle()
             if not self.clients:
                 self.engine.set_connection_status(False)
 

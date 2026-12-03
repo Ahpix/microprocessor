@@ -24,6 +24,7 @@ from game_engine.core.constants import (
     MOVE_SKILL,
     BATTLE_PHASE_RESULT,
     BATTLE_PHASE_ENDED,
+    END_REASON_DISCONNECT,
 )
 
 if TYPE_CHECKING:
@@ -68,6 +69,9 @@ class GameEngine:
 
         # 최근 처리한 message_id 캐시 (중복 방지: protocol.md 9절 최소 60초)
         self._processed_message_ids: Dict[str, tuple[float, Optional[Dict[str, Any]]]] = {}
+        # 보상 중복 적용 방지 (battle_id 기준 1회)
+        self._rewarded_battle_ids: set[str] = set()
+        self.last_battle_end_payload: Optional[Dict[str, Any]] = None
 
         # 이벤트 콜백
         self.on_state_change = on_state_change
@@ -346,9 +350,46 @@ class GameEngine:
             self._mark_state_changed()
 
     def end_battle(self):
-        """배틀 종료 후 홈 모드로 복귀 (protocol.md 10.6절)"""
+        """배틀 종료 후 보상 적용 및 홈 모드로 복귀 (protocol.md 10.6절)"""
         with self.lock:
+            battle = self.battle_manager
+            if battle is not None and battle.phase == BATTLE_PHASE_ENDED:
+                end_payload = battle.get_battle_end_payload()
+                if (
+                    battle.end_reason != END_REASON_DISCONNECT
+                    and battle.battle_id not in self._rewarded_battle_ids
+                ):
+                    for p in end_payload.get("players", []):
+                        if p.get("player_id") == self.tamagotchi.pet_id:
+                            delta = int(p.get("happiness_delta", 0))
+                            self.tamagotchi.happiness = self.tamagotchi._clamp(
+                                self.tamagotchi.happiness + delta
+                            )
+                            break
+                    self._rewarded_battle_ids.add(battle.battle_id)
+                self.last_battle_end_payload = end_payload
+
             self.battle_manager = None
             self.mode = MODE_HOME
             self.selected_menu = MENU_FEED
             self._mark_state_changed()
+
+    def abort_battle(self, reason: str = END_REASON_DISCONNECT) -> Optional[Dict[str, Any]]:
+        """게스트 연결 끊김 등으로 진행 중인 배틀을 무효 종료하고 홈으로 복귀한다."""
+        with self.lock:
+            battle = self.battle_manager
+            if battle is None:
+                return None
+
+            battle.phase = BATTLE_PHASE_ENDED
+            battle.deadline = None
+            battle.winner_player_id = None
+            battle.end_reason = reason
+            end_payload = battle.get_battle_end_payload()
+            self.last_battle_end_payload = end_payload
+
+            self.battle_manager = None
+            self.mode = MODE_HOME
+            self.selected_menu = MENU_FEED
+            self._mark_state_changed()
+            return end_payload

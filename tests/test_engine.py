@@ -195,3 +195,25 @@ def test_battle_returns_home_after_showing_final_result(battle, battle_clock):
     engine.update_tick()
     assert updates[-1]["ui"] == {"mode": MODE_HOME, "selected_menu": MENU_FEED}
     assert updates[-1]["battle"] is None
+    # 호스트 승리 보상(행복도 +20) 1회 적용 검증 (기본 50 -> 70)
+    assert updates[-1]["pet"]["happiness"] == 70
+
+    # 동일 battle_id로 end_battle() 재호출 시 보상 중복 적용 안 됨
+    engine.battle_manager = battle
+    engine.end_battle()
+    assert int(round(engine.tamagotchi.happiness)) == 70
+
+
+def test_abort_battle_on_disconnect_gives_no_reward(battle):
+    updates = []
+    engine = GameEngine(on_state_change=updates.append)
+    engine.start_battle(battle)
+    initial_happiness = int(round(engine.tamagotchi.happiness))
+
+    end_payload = engine.abort_battle()
+    assert end_payload is not None
+    assert end_payload["reason"] == "disconnect"
+    assert end_payload["winner_player_id"] is None
+    assert updates[-1]["ui"] == {"mode": MODE_HOME, "selected_menu": MENU_FEED}
+    assert updates[-1]["battle"] is None
+    assert int(round(engine.tamagotchi.happiness)) == initial_happiness

@@ -23,6 +23,41 @@ except ImportError:
 
 
 SERVER_URI = "ws://localhost:8765"
+GUEST_PLAYER_ID = "pet02_mock"
+GUEST_NAME = "MockGuest"
+
+
+class MockClientState:
+    def __init__(self):
+        self.mode = "home"
+        self.battle = None
+        self.guest_battle_id = None
+
+    @property
+    def is_guest_in_battle(self) -> bool:
+        return (
+            self.battle is not None
+            and self.guest_battle_id is not None
+            and self.battle.get("battle_id") == self.guest_battle_id
+        )
+
+    def get_my_mini_game_index(self) -> int:
+        mini = (self.battle or {}).get("mini_game") or {}
+        for p in mini.get("players", []):
+            if p.get("player_id") == GUEST_PLAYER_ID:
+                return int(p.get("next_input_index", 0))
+        return 0
+
+
+def _make_packet(msg_type: str, payload: dict) -> str:
+    return json.dumps({
+        "protocol_version": 1,
+        "type": msg_type,
+        "message_id": f"phone-{msg_type}-{uuid.uuid4().hex[:6]}",
+        "device_id": "phone01",
+        "timestamp": time.time(),
+        "payload": payload,
+    })
 
 
 async def heartbeat_loop(websocket):
@@ -45,34 +80,65 @@ async def heartbeat_loop(websocket):
             break
 
 
-async def listen_loop(websocket):
+async def listen_loop(websocket, client_state: MockClientState):
     """서버로부터 오는 메시지 수신 및 화면 출력"""
     while True:
         try:
             message = await websocket.recv()
             data = json.loads(message)
             msg_type = data.get("type")
+            payload = data.get("payload", {})
 
             if msg_type == "pong":
-                # Heartbeat 응답 (조용히 무시 또는 점 출력)
                 pass
+            elif msg_type == "accept":
+                if payload.get("guest_player_id") == GUEST_PLAYER_ID:
+                    client_state.guest_battle_id = payload.get("battle_id")
+                print(f"\n⚔️ [배틀 수락] battle_id={payload.get('battle_id')}")
+                print("👉 입력 > ", end="", flush=True)
+            elif msg_type == "mini_game":
+                phase = payload.get("phase")
+                if phase == "start":
+                    seq = " -> ".join(payload.get("sequence", []))
+                    print(f"\n⚡ [미니게임 시작!] 순서: [ {seq} ] (제한 {payload.get('timeout_seconds')}초)")
+                elif phase == "result":
+                    print(f"\n🏁 [미니게임 종료] 승자: {payload.get('winner_player_id')} ({payload.get('reason')})")
+                print("👉 입력 (a/b/c) > ", end="", flush=True)
+            elif msg_type == "battle_end":
+                print(f"\n🏆 [배틀 최종 종료] 승자: {payload.get('winner_player_id')} | 사유: {payload.get('reason')}")
+                print(f"   결과: {payload.get('players')}")
+                client_state.guest_battle_id = None
+                print("👉 조작 키 입력 (a/b/c/battle) > ", end="", flush=True)
             elif msg_type == "state":
-                pet = data.get("payload", {}).get("pet", {})
-                ui = data.get("payload", {}).get("ui", {})
+                pet = payload.get("pet", {})
+                ui = payload.get("ui", {})
+                battle = payload.get("battle")
+                client_state.mode = ui.get("mode", "home")
+                client_state.battle = battle
+                if battle is None:
+                    client_state.guest_battle_id = None
+
                 print(f"\n📩 [서버 브로드캐스트: STATE 수신]")
-                print(f"   ❤️ 다마고치 '{pet.get('name')}' 상태:")
-                print(f"     - 포만감: {pet.get('satiety'):>3}% | 행복도: {pet.get('happiness'):>3}% | 에너지: {pet.get('energy'):>3}%")
-                print(f"     - 현재 모드: [{ui.get('mode')}] | 선택 메뉴: [{ui.get('selected_menu')}]")
-                print(f"👉 조작 키 입력 (a: 메뉴이동 / b: 선택 / c: 취소) > ", end="", flush=True)
+                print(f"   ❤️ 다마고치 '{pet.get('name')}' 상태: 포만감 {pet.get('satiety')}% | 행복도 {pet.get('happiness')}% | 에너지 {pet.get('energy')}%")
+                print(f"   - 현재 모드: [{ui.get('mode')}] | 선택 메뉴: [{ui.get('selected_menu')}]")
+                if battle:
+                    players_str = " | ".join(f"{p.get('name')}: {p.get('hp')}HP" for p in battle.get("players", []))
+                    print(f"   ⚔️ 배틀 [{battle.get('phase')}] Turn {battle.get('turn')} ({players_str})")
+                    mini = battle.get("mini_game")
+                    if mini and mini.get("phase") == "start":
+                        seq = " -> ".join(mini.get("sequence", []))
+                        prog = ", ".join(f"{p.get('player_id')}:{p.get('next_input_index')}/4" for p in mini.get("players", []))
+                        print(f"   ⚡ 미니게임 순서: [{seq}] | 진행도: {prog}")
+                print("👉 조작 키 입력 (a/b/c/battle) > ", end="", flush=True)
             elif msg_type == "ack":
-                print(f"\n✅ [서버 ACK] 요청 처리 완료: {data.get('payload')}")
-                print(f"👉 조작 키 입력 (a: 메뉴이동 / b: 선택 / c: 취소) > ", end="", flush=True)
+                print(f"\n✅ [서버 ACK] 요청 처리 완료: {payload}")
+                print("👉 조작 키 입력 > ", end="", flush=True)
             elif msg_type == "error":
-                print(f"\n❌ [서버 ERROR] 오류 응답: {data.get('payload')}")
-                print(f"👉 조작 키 입력 (a: 메뉴이동 / b: 선택 / c: 취소) > ", end="", flush=True)
+                print(f"\n❌ [서버 ERROR] 오류 응답: {payload}")
+                print("👉 조작 키 입력 > ", end="", flush=True)
             else:
-                print(f"\n📩 [수신: {msg_type}] {data.get('payload')}")
-                print(f"👉 조작 키 입력 (a: 메뉴이동 / b: 선택 / c: 취소) > ", end="", flush=True)
+                print(f"\n📩 [수신: {msg_type}] {payload}")
+                print("👉 조작 키 입력 > ", end="", flush=True)
 
         except asyncio.CancelledError:
             break
@@ -81,16 +147,15 @@ async def listen_loop(websocket):
             break
 
 
-async def interactive_input_loop(websocket):
-    """사용자가 터미널에서 a, b, c 키를 누르고 엔터를 치면 가상 스마트폰 버튼 이벤트를 서버로 전송"""
+async def interactive_input_loop(websocket, client_state: MockClientState):
+    """사용자가 터미널에서 a, b, c 또는 battle 명령을 입력하면 서버로 전송"""
     loop = asyncio.get_running_loop()
-    print("\n" + "=" * 60)
+    print("\n" + "=" * 65)
     print(" 📱 가상 스마트폰 조작 인터페이스 활성화")
-    print("   [a + Enter] : 버튼 A (메뉴 이동)")
-    print("   [b + Enter] : 버튼 B (선택 / 실행)")
-    print("   [c + Enter] : 버튼 C (취소 / 초기화)")
-    print("   [q + Enter] : 클라이언트 종료")
-    print("=" * 60 + "\n")
+    print("   [a / b / c + Enter] : 홈 메뉴 조작 / 미니게임 A·B·C / 배틀 공격·방어·스킬")
+    print("   [battle + Enter]    : 게스트로 배틀 신청 (battle_invite)")
+    print("   [q + Enter]         : 클라이언트 종료")
+    print("=" * 65 + "\n")
 
     while True:
         try:
@@ -104,24 +169,50 @@ async def interactive_input_loop(websocket):
                 await websocket.close()
                 break
 
+            if cmd == "battle":
+                await websocket.send(_make_packet("battle_invite", {
+                    "player_id": GUEST_PLAYER_ID,
+                    "name": GUEST_NAME,
+                }))
+                print(f"📤 [배틀 신청 전송] {GUEST_NAME} ({GUEST_PLAYER_ID})")
+                continue
+
             button_map = {"a": "A", "b": "B", "c": "C"}
             if cmd in button_map:
                 target_btn = button_map[cmd]
-                btn_msg = {
-                    "protocol_version": 1,
-                    "type": "button_event",
-                    "message_id": f"phone-btn-{uuid.uuid4().hex[:6]}",
-                    "device_id": "phone01",
-                    "timestamp": time.time(),
-                    "payload": {
-                        "button": target_btn,
-                        "event": "press"
-                    }
-                }
-                await websocket.send(json.dumps(btn_msg))
+                if client_state.is_guest_in_battle:
+                    mini = (client_state.battle or {}).get("mini_game")
+                    if mini and mini.get("phase") == "start":
+                        idx = client_state.get_my_mini_game_index()
+                        await websocket.send(_make_packet("mini_game_input", {
+                            "battle_id": client_state.battle["battle_id"],
+                            "mini_game_id": mini["mini_game_id"],
+                            "player_id": GUEST_PLAYER_ID,
+                            "input_index": idx,
+                            "button": target_btn,
+                        }))
+                        print(f"📤 [게스트 미니게임 입력] idx={idx}, button={target_btn}")
+                        continue
+
+                    if client_state.battle.get("phase") == "choosing":
+                        move_map = {"A": "attack", "B": "defend", "C": "skill"}
+                        move = move_map[target_btn]
+                        await websocket.send(_make_packet("choose", {
+                            "battle_id": client_state.battle["battle_id"],
+                            "turn": client_state.battle["turn"],
+                            "player_id": GUEST_PLAYER_ID,
+                            "move": move,
+                        }))
+                        print(f"📤 [게스트 배틀 선택] turn={client_state.battle['turn']}, move={move}")
+                        continue
+
+                await websocket.send(_make_packet("button_event", {
+                    "button": target_btn,
+                    "event": "press",
+                }))
                 print(f"📤 [스마트폰 화면 버튼 누름 전송] >> Button {target_btn}")
             else:
-                print("알 수 없는 명령어입니다. (a, b, c 중 하나를 입력하세요)")
+                print("알 수 없는 명령어입니다. (a, b, c, battle, q 중 하나를 입력하세요)")
 
         except asyncio.CancelledError:
             break
@@ -147,9 +238,10 @@ async def run_client(uri: str = SERVER_URI):
             await websocket.send(json.dumps(req_msg))
 
             # 2. 백그라운드 태스크 시작 (수신, 하트비트, 사용자 입력)
-            listener_task = asyncio.create_task(listen_loop(websocket))
+            client_state = MockClientState()
+            listener_task = asyncio.create_task(listen_loop(websocket, client_state))
             heartbeat_task = asyncio.create_task(heartbeat_loop(websocket))
-            input_task = asyncio.create_task(interactive_input_loop(websocket))
+            input_task = asyncio.create_task(interactive_input_loop(websocket, client_state))
 
             done, pending = await asyncio.wait(
                 [listener_task, heartbeat_task, input_task],
