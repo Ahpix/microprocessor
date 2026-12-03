@@ -4,12 +4,14 @@ from game_engine.core.constants import (
     BATTLE_PHASE_CHOOSING,
     BATTLE_PHASE_RESULT,
     BATTLE_PHASE_ENDED,
+    BATTLE_PHASE_MINI_GAME,
     END_REASON_HP_ZERO,
     END_REASON_TURN_LIMIT,
     END_REASON_DRAW,
     DEFAULT_MAX_HP,
     DEFAULT_MAX_TURNS,
     SELECTION_TIMEOUT_SECONDS,
+    BATTLE_RESULT_DISPLAY_SECONDS,
     MOVE_ATTACK,
     MOVE_DEFEND,
     MOVE_SKILL,
@@ -19,6 +21,7 @@ from game_engine.core.constants import (
     DAMAGE_SKILL_WIN,
     DAMAGE_TIE,
 )
+from game_engine.battle.mini_game import MiniGame
 
 
 class BattlePlayer:
@@ -67,6 +70,8 @@ class BattleManager:
         guest_name: str,
         host_max_hp: int = DEFAULT_MAX_HP,
         guest_max_hp: int = DEFAULT_MAX_HP,
+        *,
+        with_mini_game: bool = False,
     ):
         self.battle_id = battle_id
         self.host_device_id = host_device_id
@@ -88,11 +93,18 @@ class BattleManager:
         self.end_reason: Optional[str] = None
 
         # 타임아웃 계산용 마감 시각 (monotonic 기반 판정 및 timestamp 초 노출)
-        self.deadline_mono: float = time.monotonic() + self.selection_timeout_seconds
-        self.deadline: float = time.time() + self.selection_timeout_seconds
+        self.deadline_mono: Optional[float] = None
+        self.deadline: Optional[float] = None
+        self.mini_game = None
+        if with_mini_game:
+            self.mini_game = MiniGame(battle_id, (host_player_id, guest_player_id))
+            self.phase = BATTLE_PHASE_MINI_GAME
+        else:
+            self._open_selection()
 
         # 마지막 턴 결과 캐시 (protocol.md 10.5 result)
         self.last_turn_result: Optional[Dict[str, Any]] = None
+        self._result_display_until: Optional[float] = None
 
     def choose(self, player_id: str, move: str, turn: int) -> Dict[str, Any]:
         """
@@ -132,7 +144,7 @@ class BattleManager:
 
     def check_timeout(self) -> bool:
         """선택 마감 시간 초과 검사 및 자동 defend 처리"""
-        if self.phase != BATTLE_PHASE_CHOOSING:
+        if self.phase != BATTLE_PHASE_CHOOSING or self.deadline_mono is None:
             return False
 
         if time.monotonic() >= self.deadline_mono:
@@ -248,6 +260,15 @@ class BattleManager:
         else:
             self.phase = BATTLE_PHASE_RESULT
 
+        self._result_display_until = time.monotonic() + BATTLE_RESULT_DISPLAY_SECONDS
+
+    def result_display_finished(self) -> bool:
+        """턴 결과 또는 최종 결과를 표시할 시간이 지났는지 확인"""
+        return (
+            self._result_display_until is not None
+            and time.monotonic() >= self._result_display_until
+        )
+
     def get_battle_end_payload(self) -> Dict[str, Any]:
         """protocol.md 10.6 battle_end 페이로드 생성"""
         p1 = self.players[self.host_player_id]
@@ -279,19 +300,28 @@ class BattleManager:
             return
 
         self.turn += 1
-        self.phase = BATTLE_PHASE_CHOOSING
+        self._result_display_until = None
 
         for p in self.players.values():
             p.has_chosen = False
             p.current_move = None
             p.auto_selected = False
 
+        self._open_selection()
+
+    def finish_mini_game(self):
+        """미니게임 결과 표시 후 첫 배틀 턴을 연다."""
+        self.mini_game = None
+        self._open_selection()
+
+    def _open_selection(self):
+        self.phase = BATTLE_PHASE_CHOOSING
         self.deadline_mono = time.monotonic() + self.selection_timeout_seconds
         self.deadline = time.time() + self.selection_timeout_seconds
 
     def to_dict(self) -> Dict[str, Any]:
         """protocol.md 10.3 state.battle 규격"""
-        return {
+        state = {
             "battle_id": self.battle_id,
             "host_device_id": self.host_device_id,
             "phase": self.phase,
@@ -303,3 +333,6 @@ class BattleManager:
             "winner_player_id": self.winner_player_id,
             "end_reason": self.end_reason,
         }
+        if self.mini_game is not None:
+            state["mini_game"] = self.mini_game.to_dict()
+        return state
