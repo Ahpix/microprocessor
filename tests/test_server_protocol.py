@@ -2,6 +2,8 @@ import asyncio
 import json
 
 from backend.src.server import TamagotchiServer, parse_server_args
+from game_engine.core.tamagotchi import Tamagotchi
+from storage.save_manager import save_game
 
 
 class _FakeWebSocket:
@@ -54,3 +56,18 @@ def test_server_rejects_unsupported_version_and_unknown_type(tmp_path):
     assert ws.sent[0]["payload"]["code"] == "UNSUPPORTED_VERSION"
     assert ws.sent[1]["type"] == "error"
     assert ws.sent[1]["payload"]["code"] == "UNKNOWN_TYPE"
+
+
+def test_explicit_pet_id_keeps_the_saved_character(tmp_path):
+    path = str(tmp_path / "save.json")
+    pet = Tamagotchi(name="Mochi", pet_id="old-id")
+    pet.happiness = 65
+    save_game(pet, path)
+
+    restored = TamagotchiServer(enable_hardware=False, save_path=path)
+    guest = TamagotchiServer(enable_hardware=False, save_path=path, pet_id="pet02")
+
+    assert restored.engine.tamagotchi.pet_id == "old-id"
+    assert guest.engine.tamagotchi.pet_id == "pet02"
+    assert guest.engine.tamagotchi.name == "Mochi"
+    assert round(guest.engine.tamagotchi.happiness) == 65

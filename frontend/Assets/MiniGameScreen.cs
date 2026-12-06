@@ -26,19 +26,20 @@ public sealed class MiniGameScreen : MonoBehaviour
     private class Payload
     {
         public int state_version;
+        public string host_url;
+        public bool with_mini_game = true;
+        public Pet pet;
         public Battle battle;
-        public string battle_id;
-        public string mini_game_id;
-        public string player_id;
-        public string name;
         public string button;
         public string @event;
-        public int input_index;
-        public int turn;
-        public string move;
-        public string guest_player_id;
         public string message;
         public string reply_to;
+    }
+
+    [Serializable]
+    private class Pet
+    {
+        public string pet_id;
     }
 
     [Serializable]
@@ -56,7 +57,6 @@ public sealed class MiniGameScreen : MonoBehaviour
     [Serializable]
     private class MiniGame
     {
-        public string mini_game_id;
         public string phase;
         public string[] sequence;
         public double deadline;
@@ -80,7 +80,10 @@ public sealed class MiniGameScreen : MonoBehaviour
     private readonly SemaphoreSlim sendLock = new SemaphoreSlim(1, 1);
     [SerializeField] private string serverUrl = "ws://127.0.0.1:8765";
     private string status = "";
-    private string guestBattleId;
+    private string localPetId;
+    private string pendingChallengeId;
+    private double pendingChallengeUntil;
+    private bool touchTest;
     private string pendingInputId;
     private int pendingIndex;
     private double pendingUntil;
@@ -95,6 +98,8 @@ public sealed class MiniGameScreen : MonoBehaviour
     private Text details;
     private Text feedback;
     private InputField addressField;
+    private InputField peerAddressField;
+    private Button inputMode;
     private Button connect;
     private Button challenge;
     private Button disconnect;
@@ -102,8 +107,6 @@ public sealed class MiniGameScreen : MonoBehaviour
     private Button[] keys;
 
     private bool Connected => socket?.State == WebSocketState.Open;
-    private bool IsGuest => battle != null && battle.battle_id == guestBattleId;
-    private string LocalPlayerId => IsGuest ? deviceId : battle?.players?.FirstOrDefault()?.player_id;
 
     private void OnDestroy() => session?.Cancel();
 
@@ -121,7 +124,8 @@ public sealed class MiniGameScreen : MonoBehaviour
         session = stop;
         socket = wire;
         battle = null;
-        guestBattleId = null;
+        localPetId = null;
+        pendingChallengeId = null;
         pendingInputId = null;
         stateVersion = -1;
         status = "Connecting...";
@@ -217,22 +221,28 @@ public sealed class MiniGameScreen : MonoBehaviour
         if (data == null)
             return;
 
-        if (packet.type == "accept" && data.guest_player_id == deviceId)
-            guestBattleId = data.battle_id;
-        else if (packet.type == "error")
+        if (packet.type == "error")
         {
             status = data.message;
             if (data.reply_to == pendingInputId)
                 pendingInputId = null;
+            if (data.reply_to == pendingChallengeId)
+                pendingChallengeId = null;
         }
         else if (packet.type == "state" && data.state_version >= stateVersion)
         {
             stateVersion = data.state_version;
             battle = string.IsNullOrEmpty(data.battle?.battle_id) ? null : data.battle;
+            localPetId = string.IsNullOrEmpty(data.pet?.pet_id) ? null : data.pet.pet_id;
+            if (pendingChallengeId != null && battle != null)
+            {
+                pendingChallengeId = null;
+                status = "";
+            }
             serverTime = packet.timestamp;
             receivedAt = Time.realtimeSinceStartupAsDouble;
             var mini = battle?.mini_game;
-            if (mini?.phase != "start" || Progress(mini, LocalPlayerId) > pendingIndex)
+            if (mini?.phase != "start" || Progress(mini, localPetId) > pendingIndex)
                 pendingInputId = null;
         }
     }
@@ -243,8 +253,34 @@ public sealed class MiniGameScreen : MonoBehaviour
         catch (Exception error)
         {
             pendingInputId = null;
+            if (id == pendingChallengeId)
+                pendingChallengeId = null;
             status = "Input could not be sent: " + error.Message;
         }
+    }
+
+    private void Challenge()
+    {
+        if (!Connected || stateVersion < 0 || battle != null || pendingChallengeId != null)
+            return;
+
+        string target = peerAddressField.text.Trim();
+        if (!Uri.TryCreate(target, UriKind.Absolute, out Uri endpoint)
+            || (endpoint.Scheme != "ws" && endpoint.Scheme != "wss") || string.IsNullOrEmpty(endpoint.Host))
+        {
+            status = "Enter the host Pi WebSocket URL.";
+            return;
+        }
+
+        PlayerPrefs.SetString("Tamagotchi.PeerHostUrl", target);
+        pendingChallengeId = Guid.NewGuid().ToString("N");
+        pendingChallengeUntil = Time.realtimeSinceStartupAsDouble + 8;
+        status = "Contacting the host Pi...";
+        _ = SendInputAsync("peer_battle_request", new Payload
+        {
+            host_url = target,
+            with_mini_game = false,
+        }, pendingChallengeId);
     }
 
     private int SecondsRemaining(double deadline) => Math.Max(0,
@@ -258,47 +294,34 @@ public sealed class MiniGameScreen : MonoBehaviour
 
     private void Press(string button)
     {
-        if (!Connected || battle == null)
+        if (!touchTest || !Connected || battle == null)
             return;
+
         status = "";
+        string inputId = null;
         var mini = battle.mini_game;
         if (mini?.phase == "start")
         {
-            pendingIndex = Progress(mini, LocalPlayerId);
+            pendingIndex = Progress(mini, localPetId);
             pendingUntil = Time.realtimeSinceStartupAsDouble + 2;
-            pendingInputId = Guid.NewGuid().ToString("N");
-            if (IsGuest)
-            {
-                _ = SendInputAsync("mini_game_input", new Payload
-                {
-                    battle_id = battle.battle_id, mini_game_id = mini.mini_game_id,
-                    player_id = deviceId, input_index = pendingIndex, button = button,
-                }, pendingInputId);
-                return;
-            }
+            inputId = pendingInputId = Guid.NewGuid().ToString("N");
         }
-        else if (IsGuest)
-        {
-            string move = button == "A" ? "attack" : button == "B" ? "defend" : "skill";
-            _ = SendInputAsync("choose", new Payload
-            {
-                battle_id = battle.battle_id, player_id = deviceId, turn = battle.turn, move = move,
-            });
-            return;
-        }
-        _ = SendInputAsync("button_event", new Payload { button = button, @event = "press" }, pendingInputId);
+
+        _ = SendInputAsync("button_event", new Payload { button = button, @event = "press" }, inputId);
     }
 
     private void BuildPanel()
     {
         font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-        var panel = new GameObject("Battle panel", typeof(RectTransform), typeof(Image), typeof(VerticalLayoutGroup));
+        var panel = new GameObject("Battle panel", typeof(RectTransform), typeof(Image),
+            typeof(VerticalLayoutGroup), typeof(ContentSizeFitter));
         var rect = (RectTransform)panel.transform;
         rect.SetParent(transform, false);
         rect.anchorMin = new Vector2(0.08f, 0);
         rect.anchorMax = new Vector2(0.92f, 0);
-        rect.offsetMin = new Vector2(0, 12);
-        rect.offsetMax = new Vector2(0, 232);
+        rect.pivot = new Vector2(0.5f, 0);
+        rect.anchoredPosition = new Vector2(0, 12);
+        panel.GetComponent<ContentSizeFitter>().verticalFit = ContentSizeFitter.FitMode.PreferredSize;
         panel.GetComponent<Image>().color = new Color(0.19f, 0.15f, 0.22f, 0.96f);
         var layout = panel.GetComponent<VerticalLayoutGroup>();
         layout.padding = new RectOffset(16, 16, 12, 12);
@@ -309,21 +332,9 @@ public sealed class MiniGameScreen : MonoBehaviour
         details = CreateText(rect, "Battle details", 18, 50);
         feedback = CreateText(rect, "Connection feedback", 16, 26);
 
-        var address = new GameObject("Host URL", typeof(RectTransform), typeof(Image), typeof(InputField), typeof(LayoutElement));
-        address.transform.SetParent(rect, false);
-        address.GetComponent<LayoutElement>().preferredHeight = 34;
-        address.GetComponent<Image>().color = new Color(0.30f, 0.25f, 0.34f);
-        var text = CreateText(address.transform, "URL", 18, 0);
-        text.alignment = TextAnchor.MiddleLeft;
-        text.supportRichText = false;
-        text.rectTransform.offsetMin = new Vector2(8, 0);
-        text.rectTransform.offsetMax = new Vector2(-8, 0);
-        addressField = address.GetComponent<InputField>();
-        addressField.textComponent = text;
-        addressField.targetGraphic = address.GetComponent<Image>();
-        addressField.contentType = InputField.ContentType.Standard;
-        addressField.keyboardType = TouchScreenKeyboardType.URL;
-        addressField.text = serverUrl;
+        addressField = CreateUrlInput(rect, "Local Pi URL", "Your Pi URL (ws://IP:8765)", serverUrl);
+        peerAddressField = CreateUrlInput(rect, "Opponent Pi URL", "Host Pi URL (ws://IP:8765)",
+            PlayerPrefs.GetString("Tamagotchi.PeerHostUrl", ""));
 
         connect = CreateButton(rect, "Connect", () =>
         {
@@ -335,8 +346,15 @@ public sealed class MiniGameScreen : MonoBehaviour
                 _ = ConnectAsync();
             }
         });
-        challenge = CreateButton(rect, "Challenge as guest", () =>
-            _ = SendInputAsync("battle_invite", new Payload { player_id = deviceId, name = "Guest" }));
+        challenge = CreateButton(rect, "Challenge host Pi", Challenge);
+        inputMode = CreateButton(rect, "Input: Pi buttons", () =>
+        {
+            if (pendingChallengeId == null)
+            {
+                touchTest = !touchTest;
+                status = "";
+            }
+        });
         disconnect = CreateButton(rect, "Disconnect", () => session?.Cancel());
 
         var row = new GameObject("Battle controls", typeof(RectTransform), typeof(HorizontalLayoutGroup), typeof(LayoutElement));
@@ -350,6 +368,35 @@ public sealed class MiniGameScreen : MonoBehaviour
             CreateButton(row.transform, "B", () => Press("B")),
             CreateButton(row.transform, "C", () => Press("C")),
         };
+    }
+
+    private InputField CreateUrlInput(Transform parent, string name, string hint, string value)
+    {
+        var item = new GameObject(name, typeof(RectTransform), typeof(Image), typeof(InputField), typeof(LayoutElement));
+        item.transform.SetParent(parent, false);
+        item.GetComponent<LayoutElement>().preferredHeight = 40;
+        var background = item.GetComponent<Image>();
+        background.color = new Color(0.30f, 0.25f, 0.34f);
+
+        var text = CreateText(item.transform, "URL", 18, 0);
+        var placeholder = CreateText(item.transform, "Placeholder", 16, 0);
+        placeholder.text = hint;
+        placeholder.color = new Color(0.86f, 0.79f, 0.86f);
+        foreach (var label in new[] { text, placeholder })
+        {
+            label.alignment = TextAnchor.MiddleLeft;
+            label.rectTransform.offsetMin = new Vector2(8, 0);
+            label.rectTransform.offsetMax = new Vector2(-8, 0);
+        }
+
+        var field = item.GetComponent<InputField>();
+        field.textComponent = text;
+        field.placeholder = placeholder;
+        field.targetGraphic = background;
+        field.contentType = InputField.ContentType.Standard;
+        field.keyboardType = TouchScreenKeyboardType.URL;
+        field.text = value;
+        return field;
     }
 
     private Text CreateText(Transform parent, string name, int size, int height, FontStyle style = FontStyle.Normal)
@@ -391,22 +438,34 @@ public sealed class MiniGameScreen : MonoBehaviour
 
     private void Update()
     {
+        if (pendingChallengeId != null && Time.realtimeSinceStartupAsDouble >= pendingChallengeUntil)
+        {
+            pendingChallengeId = null;
+            status = "Host Pi did not start a battle. Check its URL and the two pet IDs.";
+        }
+
+        bool ready = Connected && battle == null;
         addressField.gameObject.SetActive(!Connected);
+        peerAddressField.gameObject.SetActive(ready);
         connect.gameObject.SetActive(!Connected);
-        challenge.gameObject.SetActive(Connected && battle == null);
-        disconnect.gameObject.SetActive(Connected && battle == null);
+        challenge.gameObject.SetActive(ready);
+        challenge.interactable = stateVersion >= 0 && pendingChallengeId == null;
+        inputMode.gameObject.SetActive(ready);
+        inputMode.interactable = pendingChallengeId == null;
+        disconnect.gameObject.SetActive(ready);
         if (!Connected)
         {
             controls.gameObject.SetActive(false);
-            heading.text = "Connect to the host";
-            details.text = "Enter the host's WebSocket URL, including port 8765.";
+            heading.text = "Connect to your Pi";
+            details.text = "Enter your own Raspberry Pi WebSocket URL.";
             connect.GetComponentInChildren<Text>().text = session == null ? "Connect" : "Cancel";
         }
         else if (battle == null)
         {
             controls.gameObject.SetActive(false);
             heading.text = "Ready for a battle";
-            details.text = "Host waits here. The other player sends the challenge.";
+            inputMode.GetComponentInChildren<Text>().text = touchTest ? "Input: Touch test" : "Input: Pi buttons";
+            details.text = "Host waits here. On the guest phone, enter the host Pi URL.";
         }
         else
         {
@@ -441,10 +500,14 @@ public sealed class MiniGameScreen : MonoBehaviour
                 : choosing ? $"Turn {battle.turn}   {SecondsRemaining(battle.deadline)}s" : $"Turn {battle.turn} result";
             heading.text = title;
             details.text = string.Join("     ", battle.players.Select(player => $"{player.name}  {player.hp} HP"));
-            var player = battle.players.FirstOrDefault(item => item.player_id == LocalPlayerId);
+            var player = battle.players.FirstOrDefault(item => item.player_id == localPetId);
             if (choosing && player != null)
+            {
+                if (!touchTest)
+                    details.text += player.has_chosen ? "\nMove selected" : "\nPi buttons: A Attack / B Defend / C Skill";
                 DrawButtons("A  Attack", "B  Defend", "C  Skill", !player.has_chosen && SecondsRemaining(battle.deadline) > 0,
                     player.skill_available);
+            }
             else
                 controls.gameObject.SetActive(false);
         }
@@ -452,7 +515,7 @@ public sealed class MiniGameScreen : MonoBehaviour
 
     private void DrawButtons(string a, string b, string c, bool enabled, bool skillAvailable = true)
     {
-        controls.gameObject.SetActive(true);
+        controls.gameObject.SetActive(touchTest);
         keys[0].GetComponentInChildren<Text>().text = a;
         keys[1].GetComponentInChildren<Text>().text = b;
         keys[2].GetComponentInChildren<Text>().text = c;

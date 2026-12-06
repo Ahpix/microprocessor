@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 from game_engine.core.constants import (
     BUTTON_A,
     BUTTON_B,
@@ -100,7 +102,8 @@ def test_guest_battle_sync_and_input_forwarding():
     assert dup_choice["code"] == "INVALID_STATE"
 
 
-def test_guest_battle_end_reward_and_abort():
+def test_guest_battle_end_reward_and_abort(monkeypatch):
+    monkeypatch.setattr("game_engine.core.tamagotchi.time", SimpleNamespace(time=lambda: 1_000_000.0))
     tama = Tamagotchi("Mochi", pet_id="pet02")
     tama.happiness = 50
     engine = GameEngine(tamagotchi=tama, device_id="pi02")
