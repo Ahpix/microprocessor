@@ -561,6 +561,9 @@ MonoBehaviour:
   serverUrl: ws://127.0.0.1:8765
   catAnimation: {fileID: 948409401}
   catEmotion: {fileID: 948409402}
+  feedMenu: {fileID: 886373813}
+  playMenu: {fileID: 49548311}
+  sleepMenu: {fileID: 626416895}
 --- !u!114 &437575904
 MonoBehaviour:
   m_ObjectHideFlags: 0
