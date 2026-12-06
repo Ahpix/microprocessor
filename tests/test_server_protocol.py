@@ -71,3 +71,21 @@ def test_explicit_pet_id_keeps_the_saved_character(tmp_path):
     assert guest.engine.tamagotchi.pet_id == "pet02"
     assert guest.engine.tamagotchi.name == "Mochi"
     assert round(guest.engine.tamagotchi.happiness) == 65
+
+
+def test_hardware_manager_applies_engine_led_command():
+    from game_engine.core.engine import GameEngine
+    from hardware.src.hardware_manager import HardwareManager
+
+    engine = GameEngine()
+    hw = HardwareManager(device_id="pi01")
+    try:
+        hw.handle_led_command(engine.generate_led_command())
+        assert hw.led_controller._states["satiety"]["mode"] == "on"
+        assert hw.led_controller._states["connection"]["mode"] == "on"
+
+        engine.set_connection_status(False)
+        hw.handle_led_command(engine.generate_led_command())
+        assert hw.led_controller._states["connection"]["mode"] == "blink"
+    finally:
+        hw.cleanup()

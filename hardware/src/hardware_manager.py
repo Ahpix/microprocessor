@@ -54,13 +54,18 @@ class HardwareManager:
     def handle_led_command(self, message: Dict[str, Any]):
         """
         게임 엔진으로부터 수신한 led_command 메시지 처리
+        - 프로토콜 전체 래퍼({"type": "led_command", "payload": {"leds": ...}})와
+          GameEngine.generate_led_command() 반환 형식({"leds": ...}) 모두 지원
         """
-        if message.get("type") != "led_command":
-            return
+        if "type" in message:
+            if message.get("type") != "led_command":
+                return
+            leds = message.get("payload", {}).get("leds", {})
+        else:
+            leds = message.get("leds", {})
 
-        payload = message.get("payload", {})
-        leds = payload.get("leds", {})
-        self.led_controller.apply_led_command(leds)
+        if leds:
+            self.led_controller.apply_led_command(leds)
 
     def set_connection_status(self, is_connected: bool):
         """
