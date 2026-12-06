@@ -48,6 +48,7 @@ class GameEngine:
         device_id: str = "pi01",
         on_state_change: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_led_command: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_guest_battle_input: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     ):
         self.lock = threading.RLock()
         self.device_id = device_id
@@ -58,8 +59,11 @@ class GameEngine:
         self.mode = MODE_HOME
         self.selected_menu = MENU_FEED
 
-        # 배틀 매니저
+        # 배틀 매니저 (호스트일 때 사용) 및 게스트 배틀 상태 (게스트일 때 사용)
         self.battle_manager: Optional[BattleManager] = None
+        self.guest_battle_state: Optional[Dict[str, Any]] = None
+        self._guest_pending_move: Optional[str] = None
+        self._guest_pending_turn: Optional[int] = None
 
         # 상태 버전 (클라이언트에 보이는 상태가 변경될 때마다 증가)
         self.state_version = 1
@@ -76,6 +80,7 @@ class GameEngine:
         # 이벤트 콜백
         self.on_state_change = on_state_change
         self.on_led_command = on_led_command
+        self.on_guest_battle_input = on_guest_battle_input
 
     def _mark_state_changed(self):
         """상태 변경 플래그: state_version 증가 및 등록된 콜백 실행"""
@@ -99,7 +104,10 @@ class GameEngine:
             self.mode = MODE_HOME
             self.selected_menu = MENU_FEED
 
-        battle_data = self.battle_manager.to_dict() if self.battle_manager else None
+        if self.battle_manager is not None:
+            battle_data = self.battle_manager.to_dict()
+        else:
+            battle_data = self.guest_battle_state
 
         return {
             "state_version": self.state_version,
@@ -225,15 +233,18 @@ class GameEngine:
                 return {"status": "error", "code": "INVALID_STATE", "message": "Pet is not alive"}
 
             if self.mode == MODE_MINI_GAME:
-                battle = self.battle_manager
-                mini_game = battle.mini_game
-                result = self._apply_mini_game_input(
-                    mini_game, battle.host_player_id,
-                    mini_game.next_index[battle.host_player_id], button,
-                )
-                if message_id and result["status"] == "error":
-                    self._processed_message_ids[message_id] = (now, result)
-                return result
+                if self.battle_manager is not None:
+                    mini_game = self.battle_manager.mini_game
+                    result = self._apply_mini_game_input(
+                        mini_game, self.battle_manager.host_player_id,
+                        mini_game.next_index[self.battle_manager.host_player_id], button,
+                    )
+                    if message_id and result["status"] == "error":
+                        self._processed_message_ids[message_id] = (now, result)
+                    return result
+                elif self.guest_battle_state is not None:
+                    return self._forward_guest_mini_game_input(button)
+                return {"status": "error", "code": "INVALID_STATE", "message": "No active mini-game"}
 
             # 모드별 입력 처리
             changed = False
@@ -242,7 +253,12 @@ class GameEngine:
             elif self.mode == MODE_SLEEP:
                 changed = self._handle_button_sleep(button)
             elif self.mode == MODE_BATTLE:
-                changed = self._handle_button_battle(button)
+                if self.battle_manager is not None:
+                    changed = self._handle_button_battle(button)
+                elif self.guest_battle_state is not None:
+                    return self._forward_guest_battle_choice(button)
+                else:
+                    return {"status": "error", "code": "INVALID_STATE", "message": "No active battle"}
 
             if changed:
                 self._mark_state_changed()
@@ -389,6 +405,156 @@ class GameEngine:
             self.last_battle_end_payload = end_payload
 
             self.battle_manager = None
+            self.mode = MODE_HOME
+            self.selected_menu = MENU_FEED
+            self._mark_state_changed()
+            return end_payload
+
+    # ===== 게스트(Peer Client) 배틀 동기화 및 입력 포워딩 =====
+
+    @property
+    def is_guest_battle(self) -> bool:
+        with self.lock:
+            return self.guest_battle_state is not None and self.battle_manager is None
+
+    def _forward_guest_mini_game_input(self, button: str) -> Dict[str, Any]:
+        battle = self.guest_battle_state or {}
+        mini_game = battle.get("mini_game")
+        if not mini_game or mini_game.get("phase") != "start":
+            return {"status": "error", "code": "INVALID_STATE", "message": "Mini-game is not accepting input"}
+
+        input_index = 0
+        for p in mini_game.get("players", []):
+            if p.get("player_id") == self.tamagotchi.pet_id:
+                input_index = int(p.get("next_input_index", 0))
+                break
+
+        payload = {
+            "battle_id": battle.get("battle_id"),
+            "mini_game_id": mini_game.get("mini_game_id"),
+            "player_id": self.tamagotchi.pet_id,
+            "input_index": input_index,
+            "button": button,
+        }
+        if self.on_guest_battle_input:
+            self.on_guest_battle_input("mini_game_input", payload)
+        return {"status": "accepted"}
+
+    def _forward_guest_battle_choice(self, button: str) -> Dict[str, Any]:
+        battle = self.guest_battle_state or {}
+        if battle.get("phase") != "choosing":
+            return {"status": "error", "code": "INVALID_STATE", "message": "Not in choosing phase"}
+
+        move_map = {
+            BUTTON_A: MOVE_ATTACK,
+            BUTTON_B: MOVE_DEFEND,
+            BUTTON_C: MOVE_SKILL,
+        }
+        move = move_map.get(button)
+        if not move:
+            return {"status": "error", "code": "INVALID_PAYLOAD", "message": "Invalid button"}
+
+        turn = battle.get("turn", 1)
+        for p in battle.get("players", []):
+            if p.get("player_id") == self.tamagotchi.pet_id:
+                if p.get("has_chosen") or (self._guest_pending_turn == turn and self._guest_pending_move is not None):
+                    return {"status": "error", "code": "INVALID_STATE", "message": "Move already chosen for this turn"}
+                if move == MOVE_SKILL and not p.get("skill_available", True):
+                    return {"status": "error", "code": "SKILL_COOLDOWN", "message": "Skill is on cooldown"}
+                break
+
+        self._guest_pending_turn = turn
+        self._guest_pending_move = move
+        payload = {
+            "battle_id": battle.get("battle_id"),
+            "turn": turn,
+            "player_id": self.tamagotchi.pet_id,
+            "move": move,
+        }
+        if self.on_guest_battle_input:
+            self.on_guest_battle_input("choose", payload)
+        return {"status": "accepted"}
+
+    def sync_guest_battle(self, battle_state: Optional[Dict[str, Any]]):
+        """호스트로부터 수신한 battle 상태를 게스트 엔진에 동기화한다."""
+        with self.lock:
+            if self.battle_manager is not None:
+                return
+
+            if battle_state is None:
+                if self.guest_battle_state is not None:
+                    self.guest_battle_state = None
+                    self._guest_pending_move = None
+                    self._guest_pending_turn = None
+                    self.mode = MODE_HOME
+                    self.selected_menu = MENU_FEED
+                    self._mark_state_changed()
+                return
+
+            self.guest_battle_state = battle_state
+            if battle_state.get("phase") != "choosing" or battle_state.get("turn") != self._guest_pending_turn:
+                self._guest_pending_move = None
+                self._guest_pending_turn = None
+
+            mini_game = battle_state.get("mini_game")
+            if mini_game is not None or battle_state.get("phase") == "mini_game":
+                self.mode = MODE_MINI_GAME
+            else:
+                self.mode = MODE_BATTLE
+            self.selected_menu = None
+            self._mark_state_changed()
+
+    def apply_guest_battle_end(self, end_payload: Dict[str, Any]):
+        """호스트로부터 수신한 battle_end 결과를 게스트 캐릭터에 반영하고 홈으로 복귀한다."""
+        with self.lock:
+            battle_id = end_payload.get("battle_id")
+            reason = end_payload.get("reason")
+            if (
+                battle_id
+                and reason != END_REASON_DISCONNECT
+                and battle_id not in self._rewarded_battle_ids
+            ):
+                for p in end_payload.get("players", []):
+                    if p.get("player_id") == self.tamagotchi.pet_id:
+                        delta = int(p.get("happiness_delta", 0))
+                        self.tamagotchi.happiness = self.tamagotchi._clamp(
+                            self.tamagotchi.happiness + delta
+                        )
+                        break
+                self._rewarded_battle_ids.add(battle_id)
+
+            self.last_battle_end_payload = end_payload
+            self.guest_battle_state = None
+            self._guest_pending_move = None
+            self._guest_pending_turn = None
+            self.mode = MODE_HOME
+            self.selected_menu = MENU_FEED
+            self._mark_state_changed()
+
+    def abort_guest_battle(self, reason: str = END_REASON_DISCONNECT) -> Optional[Dict[str, Any]]:
+        """호스트 연결 끊김 등으로 게스트 배틀을 무효 종료한다."""
+        with self.lock:
+            if self.guest_battle_state is None:
+                return None
+
+            battle = self.guest_battle_state
+            end_payload = {
+                "battle_id": battle.get("battle_id"),
+                "winner_player_id": None,
+                "reason": reason,
+                "players": [
+                    {
+                        "player_id": p.get("player_id"),
+                        "final_hp": p.get("hp", 0),
+                        "happiness_delta": 0,
+                    }
+                    for p in battle.get("players", [])
+                ],
+            }
+            self.last_battle_end_payload = end_payload
+            self.guest_battle_state = None
+            self._guest_pending_move = None
+            self._guest_pending_turn = None
             self.mode = MODE_HOME
             self.selected_menu = MENU_FEED
             self._mark_state_changed()
