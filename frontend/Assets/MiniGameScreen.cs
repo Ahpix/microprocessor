@@ -29,6 +29,7 @@ public sealed class MiniGameScreen : MonoBehaviour
         public string host_url;
         public bool with_mini_game = true;
         public Pet pet;
+        public CareUi ui;
         public Battle battle;
         public string button;
         public string @event;
@@ -40,6 +41,27 @@ public sealed class MiniGameScreen : MonoBehaviour
     private class Pet
     {
         public string pet_id;
+        public string name;
+        public int satiety;
+        public int happiness;
+        public int energy;
+        public bool is_alive;
+        public bool is_sleeping;
+    }
+
+    [Serializable]
+    private class CareUi
+    {
+        public string mode;
+        public string selected_menu;
+        public CareAction last_care_action;
+    }
+
+    [Serializable]
+    private class CareAction
+    {
+        public string type;
+        public int version;
     }
 
     [Serializable]
@@ -79,6 +101,8 @@ public sealed class MiniGameScreen : MonoBehaviour
     private readonly string deviceId = "unity-" + Guid.NewGuid().ToString("N");
     private readonly SemaphoreSlim sendLock = new SemaphoreSlim(1, 1);
     [SerializeField] private string serverUrl = "ws://127.0.0.1:8765";
+    [SerializeField] private CatAnimation catAnimation;
+    [SerializeField] private CatEmotionController catEmotion;
     private string status = "";
     private string localPetId;
     private string pendingChallengeId;
@@ -90,10 +114,17 @@ public sealed class MiniGameScreen : MonoBehaviour
     private ClientWebSocket socket;
     private CancellationTokenSource session;
     private Battle battle;
+    private Pet pet;
+    private CareUi careUi;
+    private bool showBattleSetup;
     private int stateVersion = -1;
     private double serverTime;
     private double receivedAt;
     private Font font;
+    private RectTransform panelRect;
+    private GameObject careStatus;
+    private Text[] statLabels;
+    private RectTransform[] statFills;
     private Text heading;
     private Text details;
     private Text feedback;
@@ -101,12 +132,17 @@ public sealed class MiniGameScreen : MonoBehaviour
     private InputField peerAddressField;
     private Button inputMode;
     private Button connect;
+    private Button battleSetup;
     private Button challenge;
     private Button disconnect;
     private HorizontalLayoutGroup controls;
     private Button[] keys;
 
     private bool Connected => socket?.State == WebSocketState.Open;
+    private bool CanCare => Connected && pet?.is_alive == true
+        && (pet.is_sleeping || careUi?.mode == "home");
+    private bool CanChallenge => CanCare && !pet.is_sleeping && battle == null
+        && pendingChallengeId == null;
 
     private void OnDestroy() => session?.Cancel();
 
@@ -124,6 +160,9 @@ public sealed class MiniGameScreen : MonoBehaviour
         session = stop;
         socket = wire;
         battle = null;
+        pet = null;
+        careUi = null;
+        showBattleSetup = false;
         localPetId = null;
         pendingChallengeId = null;
         pendingInputId = null;
@@ -171,6 +210,7 @@ public sealed class MiniGameScreen : MonoBehaviour
     private void Awake()
     {
         serverUrl = PlayerPrefs.GetString("Tamagotchi.ServerUrl", serverUrl);
+        catAnimation?.UseServerState();
         BuildPanel();
     }
 
@@ -231,9 +271,20 @@ public sealed class MiniGameScreen : MonoBehaviour
         }
         else if (packet.type == "state" && data.state_version >= stateVersion)
         {
+            int previousVersion = stateVersion;
+            string previousMenu = careUi?.selected_menu;
+            bool wasInBattle = battle != null;
             stateVersion = data.state_version;
             battle = string.IsNullOrEmpty(data.battle?.battle_id) ? null : data.battle;
-            localPetId = string.IsNullOrEmpty(data.pet?.pet_id) ? null : data.pet.pet_id;
+            pet = string.IsNullOrEmpty(data.pet?.pet_id) ? null : data.pet;
+            careUi = data.ui;
+            localPetId = pet?.pet_id;
+            if (battle != null || wasInBattle || pet?.is_sleeping == true)
+                showBattleSetup = false;
+            else if (careUi?.selected_menu == "battle" && previousMenu != "battle")
+                showBattleSetup = true;
+
+            ApplyCareState(previousVersion);
             if (pendingChallengeId != null && battle != null)
             {
                 pendingChallengeId = null;
@@ -245,6 +296,44 @@ public sealed class MiniGameScreen : MonoBehaviour
             if (mini?.phase != "start" || Progress(mini, localPetId) > pendingIndex)
                 pendingInputId = null;
         }
+    }
+
+    private void ApplyCareState(int previousVersion)
+    {
+        if (pet == null)
+            return;
+
+        if (pet.is_alive && pet.is_sleeping)
+            catAnimation?.Sleep();
+        else
+            catAnimation?.WakeUp();
+
+        var action = careUi?.last_care_action;
+        if (pet.is_alive && !pet.is_sleeping && battle == null
+            && previousVersion >= 0 && action != null && action.version > previousVersion)
+        {
+            if (action.type == "feed")
+                catAnimation?.Eat();
+            else if (action.type == "play")
+                catAnimation?.Play();
+        }
+
+        DrawStat(0, "Satiety", pet.satiety);
+        DrawStat(1, "Happiness", pet.happiness);
+        DrawStat(2, "Energy", pet.energy);
+    }
+
+    private CatEmotion RoomEmotion()
+    {
+        if (!Connected || battle != null || pet?.is_alive != true)
+            return CatEmotion.None;
+        if (pet.is_sleeping)
+            return CatEmotion.Sleepy;
+        if (pet.satiety <= 30)
+            return CatEmotion.Hungry;
+        if (pet.energy <= 30)
+            return CatEmotion.Sleepy;
+        return pet.happiness <= 30 ? CatEmotion.Play : CatEmotion.None;
     }
 
     private async Task SendInputAsync(string kind, Payload data, string id = null)
@@ -261,7 +350,7 @@ public sealed class MiniGameScreen : MonoBehaviour
 
     private void Challenge()
     {
-        if (!Connected || stateVersion < 0 || battle != null || pendingChallengeId != null)
+        if (!CanChallenge)
             return;
 
         string target = peerAddressField.text.Trim();
@@ -294,12 +383,12 @@ public sealed class MiniGameScreen : MonoBehaviour
 
     private void Press(string button)
     {
-        if (!touchTest || !Connected || battle == null)
+        if (!touchTest || !Connected || (battle == null && !CanCare))
             return;
 
         status = "";
         string inputId = null;
-        var mini = battle.mini_game;
+        var mini = battle?.mini_game;
         if (mini?.phase == "start")
         {
             pendingIndex = Progress(mini, localPetId);
@@ -315,12 +404,9 @@ public sealed class MiniGameScreen : MonoBehaviour
         font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
         var panel = new GameObject("Battle panel", typeof(RectTransform), typeof(Image),
             typeof(VerticalLayoutGroup), typeof(ContentSizeFitter));
-        var rect = (RectTransform)panel.transform;
+        var rect = panelRect = (RectTransform)panel.transform;
         rect.SetParent(transform, false);
-        rect.anchorMin = new Vector2(0.08f, 0);
-        rect.anchorMax = new Vector2(0.92f, 0);
-        rect.pivot = new Vector2(0.5f, 0);
-        rect.anchoredPosition = new Vector2(0, 12);
+        PositionPanel(rect, false, 12);
         panel.GetComponent<ContentSizeFitter>().verticalFit = ContentSizeFitter.FitMode.PreferredSize;
         panel.GetComponent<Image>().color = new Color(0.19f, 0.15f, 0.22f, 0.96f);
         var layout = panel.GetComponent<VerticalLayoutGroup>();
@@ -346,6 +432,7 @@ public sealed class MiniGameScreen : MonoBehaviour
                 _ = ConnectAsync();
             }
         });
+        battleSetup = CreateButton(rect, "Battle setup", () => showBattleSetup = !showBattleSetup);
         challenge = CreateButton(rect, "Challenge host Pi", Challenge);
         inputMode = CreateButton(rect, "Input: Pi buttons", () =>
         {
@@ -368,6 +455,71 @@ public sealed class MiniGameScreen : MonoBehaviour
             CreateButton(row.transform, "B", () => Press("B")),
             CreateButton(row.transform, "C", () => Press("C")),
         };
+        BuildCareStatus();
+    }
+
+    private static void PositionPanel(RectTransform rect, bool atTop, float inset)
+    {
+        float edge = atTop ? 1 : 0;
+        rect.anchorMin = new Vector2(0.08f, edge);
+        rect.anchorMax = new Vector2(0.92f, edge);
+        rect.pivot = new Vector2(0.5f, edge);
+        rect.anchoredPosition = new Vector2(0, atTop ? -inset : inset);
+    }
+
+    private void BuildCareStatus()
+    {
+        careStatus = new GameObject("Care status", typeof(RectTransform), typeof(Image), typeof(HorizontalLayoutGroup));
+        var rect = (RectTransform)careStatus.transform;
+        rect.SetParent(transform, false);
+        PositionPanel(rect, true, 12);
+        rect.sizeDelta = new Vector2(0, 72);
+        var background = careStatus.GetComponent<Image>();
+        background.color = new Color(0.19f, 0.15f, 0.22f, 0.96f);
+        background.raycastTarget = false;
+        var layout = careStatus.GetComponent<HorizontalLayoutGroup>();
+        layout.padding = new RectOffset(16, 16, 8, 8);
+        layout.spacing = 12;
+        statLabels = new Text[3];
+        statFills = new RectTransform[3];
+        var colors = new[] { new Color(0.96f, 0.67f, 0.36f), new Color(0.94f, 0.53f, 0.64f),
+            new Color(0.50f, 0.82f, 0.70f) };
+
+        for (int i = 0; i < statLabels.Length; i++)
+        {
+            var meter = new GameObject("Stat meter", typeof(RectTransform), typeof(VerticalLayoutGroup));
+            meter.transform.SetParent(rect, false);
+            var meterLayout = meter.GetComponent<VerticalLayoutGroup>();
+            meterLayout.childAlignment = TextAnchor.MiddleCenter;
+            meterLayout.spacing = 4;
+            meterLayout.childForceExpandHeight = false;
+            statLabels[i] = CreateText(meter.transform, "Value", 22, 30, FontStyle.Bold);
+            statLabels[i].resizeTextForBestFit = true;
+            statLabels[i].resizeTextMinSize = 11;
+            statLabels[i].resizeTextMaxSize = 22;
+
+            var track = new GameObject("Track", typeof(RectTransform), typeof(Image), typeof(LayoutElement));
+            track.transform.SetParent(meter.transform, false);
+            track.GetComponent<LayoutElement>().preferredHeight = 9;
+            track.GetComponent<Image>().color = new Color(0.36f, 0.31f, 0.40f);
+            track.GetComponent<Image>().raycastTarget = false;
+            var fill = new GameObject("Fill", typeof(RectTransform), typeof(Image));
+            fill.transform.SetParent(track.transform, false);
+            statFills[i] = (RectTransform)fill.transform;
+            statFills[i].anchorMin = Vector2.zero;
+            statFills[i].offsetMin = statFills[i].offsetMax = Vector2.zero;
+            fill.GetComponent<Image>().color = colors[i];
+            fill.GetComponent<Image>().raycastTarget = false;
+        }
+        careStatus.SetActive(false);
+    }
+
+    private void DrawStat(int index, string label, int value)
+    {
+        statLabels[index].text = $"{label} {value}";
+        var fill = statFills[index];
+        fill.anchorMax = new Vector2(Mathf.Clamp01(value / 100f), 1);
+        fill.offsetMin = fill.offsetMax = Vector2.zero;
     }
 
     private InputField CreateUrlInput(Transform parent, string name, string hint, string value)
@@ -444,15 +596,37 @@ public sealed class MiniGameScreen : MonoBehaviour
             status = "Host Pi did not start a battle. Check its URL and the two pet IDs.";
         }
 
-        bool ready = Connected && battle == null;
+        bool inRoom = Connected && battle == null;
+        bool hasPetStatus = inRoom && pet != null;
+        bool canSetUp = inRoom && CanCare && !pet.is_sleeping;
+        bool showSetup = canSetUp && showBattleSetup;
+        bool atTop = !Connected || inRoom;
+        float inset = hasPetStatus ? 92 : 12;
+        if (panelRect.anchorMin.y != (atTop ? 1 : 0) || Mathf.Abs(panelRect.anchoredPosition.y) != inset)
+            PositionPanel(panelRect, atTop, inset);
+
+        careStatus.SetActive(hasPetStatus);
         addressField.gameObject.SetActive(!Connected);
-        peerAddressField.gameObject.SetActive(ready);
         connect.gameObject.SetActive(!Connected);
-        challenge.gameObject.SetActive(ready);
-        challenge.interactable = stateVersion >= 0 && pendingChallengeId == null;
-        inputMode.gameObject.SetActive(ready);
+        battleSetup.gameObject.SetActive(canSetUp);
+        battleSetup.interactable = pendingChallengeId == null;
+        battleSetup.GetComponentInChildren<Text>().text = showSetup ? "Close battle setup" : "Battle setup";
+        peerAddressField.gameObject.SetActive(showSetup);
+        challenge.gameObject.SetActive(showSetup);
+        challenge.interactable = CanChallenge;
+        inputMode.gameObject.SetActive(inRoom);
         inputMode.interactable = pendingChallengeId == null;
-        disconnect.gameObject.SetActive(ready);
+        disconnect.gameObject.SetActive(inRoom);
+        feedback.gameObject.SetActive(!string.IsNullOrEmpty(status));
+        feedback.text = status ?? "";
+
+        if (catEmotion != null)
+        {
+            CatEmotion emotion = RoomEmotion();
+            if (catEmotion.CurrentEmotion != emotion)
+                catEmotion.SetEmotion(emotion);
+        }
+
         if (!Connected)
         {
             controls.gameObject.SetActive(false);
@@ -460,18 +634,49 @@ public sealed class MiniGameScreen : MonoBehaviour
             details.text = "Enter your own Raspberry Pi WebSocket URL.";
             connect.GetComponentInChildren<Text>().text = session == null ? "Connect" : "Cancel";
         }
-        else if (battle == null)
+        else if (inRoom)
         {
-            controls.gameObject.SetActive(false);
-            heading.text = "Ready for a battle";
-            inputMode.GetComponentInChildren<Text>().text = touchTest ? "Input: Touch test" : "Input: Pi buttons";
-            details.text = "Host waits here. On the guest phone, enter the host Pi URL.";
+            DrawRoom(showSetup);
         }
         else
         {
             DrawBattle();
         }
-        feedback.text = status ?? "";
+    }
+
+    private void DrawRoom(bool showSetup)
+    {
+        heading.text = pet?.name ?? "Waiting for pet state";
+        inputMode.GetComponentInChildren<Text>().text = touchTest ? "Input: Touch test" : "Input: Pi buttons";
+        if (pet == null || !pet.is_alive)
+        {
+            controls.gameObject.SetActive(false);
+            details.text = pet == null ? "Waiting for a state update from your Pi." : "Your pet has died.";
+            return;
+        }
+
+        if (pet.is_sleeping)
+        {
+            details.text = touchTest ? "Sleeping" : "Sleeping · B Wake up";
+            DrawButtons("", "B  Wake up", "", CanCare);
+            keys[0].gameObject.SetActive(false);
+            keys[2].gameObject.SetActive(false);
+            return;
+        }
+
+        string menu = careUi?.selected_menu switch
+        {
+            "feed" => "Feed",
+            "play" => "Play",
+            "sleep" => "Sleep",
+            "battle" => "Battle",
+            _ => "Waiting for menu",
+        };
+        const string menuHint = "A Next menu / B Confirm / C Reset to Feed";
+        details.text = showSetup ? $"Selected: {menu}\nGuest enters the host Pi URL. Host waits."
+            : touchTest ? $"Selected: {menu}" : $"Selected: {menu}\n{menuHint}";
+        DrawButtons("A  Next menu", "B  Confirm", "C  Reset", CanCare);
+        keys[1].interactable = CanCare && careUi?.selected_menu != "battle";
     }
 
     private void DrawBattle()
@@ -516,6 +721,8 @@ public sealed class MiniGameScreen : MonoBehaviour
     private void DrawButtons(string a, string b, string c, bool enabled, bool skillAvailable = true)
     {
         controls.gameObject.SetActive(touchTest);
+        keys[0].gameObject.SetActive(true);
+        keys[2].gameObject.SetActive(true);
         keys[0].GetComponentInChildren<Text>().text = a;
         keys[1].GetComponentInChildren<Text>().text = b;
         keys[2].GetComponentInChildren<Text>().text = c;

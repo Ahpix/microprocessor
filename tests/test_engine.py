@@ -1,3 +1,4 @@
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -32,6 +33,56 @@ def test_initial_state():
     assert state["ui"]["selected_menu"] == MENU_FEED
     assert state["battle"] is None
     assert state["pet"]["pet_id"] == "pet01"
+
+
+def test_care_action_versions_track_successful_inputs():
+    updates = []
+    engine = GameEngine(on_state_change=updates.append)
+    assert "last_care_action" not in engine.get_state()["ui"]
+
+    engine.handle_button_event(BUTTON_B, message_id="feed")
+    feed = updates[-1]
+    assert feed["pet"]["satiety"] == 100
+    assert feed["ui"]["last_care_action"] == {"type": MENU_FEED, "version": feed["state_version"]}
+    engine.handle_button_event(BUTTON_B, message_id="feed")
+    assert len(updates) == 1
+
+    engine.handle_button_event(BUTTON_A)
+    assert updates[-1]["ui"]["last_care_action"] == feed["ui"]["last_care_action"]
+    engine.handle_button_event(BUTTON_B)
+    play = updates[-1]
+    assert play["ui"]["last_care_action"] == {"type": MENU_PLAY, "version": play["state_version"]}
+
+    engine.tamagotchi.energy = 0
+    engine.handle_button_event(BUTTON_B)
+    assert updates[-1] == play
+
+
+def test_care_tick_broadcasts_visible_changes_once():
+    updates = []
+    engine = GameEngine(on_state_change=updates.append)
+    engine.update_tick()
+    assert updates == []
+
+    engine.tamagotchi.last_update = time.time() - 3600
+    current = engine.get_state()
+    assert current["pet"]["satiety"] < 100
+    engine.update_tick()
+    assert updates[-1]["pet"]["satiety"] == current["pet"]["satiety"]
+    assert updates[-1]["state_version"] == current["state_version"] + 1
+    engine.update_tick()
+    assert len(updates) == 1
+
+
+def test_loaded_sleep_accepts_wake_button():
+    pet = Tamagotchi("Tama", pet_id="pet01")
+    assert pet.sleep()
+    engine = GameEngine(tamagotchi=pet)
+
+    assert engine.get_state()["ui"]["mode"] == MODE_SLEEP
+    engine.handle_button_event(BUTTON_B)
+    assert engine.get_state()["ui"]["mode"] == MODE_HOME
+    assert not pet.is_sleeping
 
 
 def test_home_menu_navigation():

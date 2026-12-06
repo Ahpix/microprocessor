@@ -26,14 +26,8 @@ public class CatEmotionController : MonoBehaviour
         SetEmotion(CatEmotion.None);
     }
 
-    private void Update()
-    {
-        // TODO: 추후 배고픔/졸림/놀이 주기 타이머 또는 라즈베리파이 상태 체크 로직 추가
-    }
-
     /// <summary>
     /// 고양이 머리 위 이모티콘을 변경하거나 숨깁니다.
-    /// 추후 GameManager나 라즈베리파이 통신 모듈에서 이 함수만 호출하면 됩니다.
     /// </summary>
     public void SetEmotion(CatEmotion emotion)
     {
