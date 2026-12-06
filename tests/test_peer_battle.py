@@ -2,7 +2,9 @@ import asyncio
 import json
 import uuid
 import time
+from types import SimpleNamespace
 
+import pytest
 import websockets
 
 from backend.src.server import TamagotchiServer
@@ -18,7 +20,7 @@ async def _wait_until(predicate, timeout=5.0, interval=0.05):
     raise AssertionError("Condition timed out")
 
 
-async def _run_peer_battle_e2e(tmp_path):
+async def _run_peer_battle_e2e(tmp_path, with_mini_game):
     host_save = str(tmp_path / "host_save.json")
     guest_save = str(tmp_path / "guest_save.json")
 
@@ -76,43 +78,56 @@ async def _run_peer_battle_e2e(tmp_path):
         task_b = asyncio.create_task(unity_listener(unity_b, guest_unity_states, guest_unity_battle_ends))
 
         # 1. 게스트 Unity B가 자기 파이 B에게 호스트 파이 A로 배틀 요청
+        payload = {"host_url": host_url}
+        if not with_mini_game:
+            payload["with_mini_game"] = False
         await unity_b.send(json.dumps({
             "protocol_version": 1,
             "type": "peer_battle_request",
             "message_id": f"u-b-{uuid.uuid4().hex[:6]}",
             "device_id": "unity-b",
             "timestamp": time.time(),
-            "payload": {"host_url": host_url},
+            "payload": payload,
         }))
 
-        # 양쪽 모두 미니게임 모드 진입 대기
-        await _wait_until(
-            lambda: host.engine.get_state()["ui"]["mode"] == "mini_game"
-            and guest.engine.get_state()["ui"]["mode"] == "mini_game"
-        )
-
-        # 미니게임 시퀀스를 양쪽 물리 버튼으로 빠르게 완료 (호스트가 승리하도록 입력)
-        seq = list(host.engine.battle_manager.mini_game.sequence)
-        for btn in seq:
-            host._on_hardware_button_event({"payload": {"button": btn, "event": "press"}, "message_id": uuid.uuid4().hex})
-            await asyncio.sleep(0.01)
-
-        await _wait_until(lambda: host.engine.battle_manager.mini_game.reason == "completed")
-
-        # 결과 표시 시간(3초)을 기다리지 않고 테스트에서 즉시 배틀 1턴으로 전환
-        host.engine.battle_manager.finish_mini_game()
-        with host.engine.lock:
-            host.engine.mode = "battle"
-            host.engine._mark_state_changed()
+        if with_mini_game:
+            await _wait_until(
+                lambda: host.engine.get_state()["ui"]["mode"] == "mini_game"
+                and guest.engine.get_state()["ui"]["mode"] == "mini_game"
+            )
+            for button in host.engine.battle_manager.mini_game.sequence:
+                host._on_hardware_button_event({
+                    "payload": {"button": button, "event": "press"},
+                    "message_id": uuid.uuid4().hex,
+                })
+                await asyncio.sleep(0.01)
+            await _wait_until(lambda: host.engine.battle_manager.mini_game.reason == "completed")
+            with host.engine.lock:
+                host.engine.battle_manager.finish_mini_game()
+                host.engine.mode = "battle"
+                host.engine._mark_state_changed()
 
         await _wait_until(
             lambda: host.engine.get_state()["ui"]["mode"] == "battle"
             and guest.engine.get_state()["ui"]["mode"] == "battle"
         )
 
-        # 2. 배틀 턴 진행: 호스트 물리 버튼 A(attack), 게스트 물리 버튼 C(skill) -> 호스트 승 (게스트 -20HP)
-        host._on_hardware_button_event({"payload": {"button": "A", "event": "press"}, "message_id": uuid.uuid4().hex})
-        guest._on_hardware_button_event({"payload": {"button": "C", "event": "press"}, "message_id": uuid.uuid4().hex})
+        assert host.engine.battle_manager.turn == 1
+        assert host.engine.battle_manager.mini_game is None
+        assert guest.engine.get_state()["battle"].get("mini_game") is None
+
+        # 터치 테스트에서는 양쪽 Unity가 연결된 자기 파이에 같은 포맷으로 전송한다.
+        for pi, unity, button in ((host, unity_a, "A"), (guest, unity_b, "C")):
+            event = {
+                "protocol_version": 1,
+                "type": "button_event",
+                "message_id": uuid.uuid4().hex,
+                "payload": {"button": button, "event": "press"},
+            }
+            if with_mini_game:
+                pi._on_hardware_button_event(event)
+            else:
+                await unity.send(json.dumps(event))
 
         await _wait_until(
             lambda: guest.engine.get_state()["battle"] is not None
@@ -120,6 +135,10 @@ async def _run_peer_battle_e2e(tmp_path):
         )
 
         # 호스트/게스트 Unity 모두 동일한 HP를 받았는지 확인
+        await _wait_until(lambda: all(
+            states and states[-1].get("battle") and states[-1]["battle"]["players"][1]["hp"] == 80
+            for states in (host_unity_states, guest_unity_states)
+        ))
         assert host_unity_states[-1]["battle"]["players"][1]["hp"] == 80
         assert guest_unity_states[-1]["battle"]["players"][1]["hp"] == 80
 
@@ -157,6 +176,7 @@ async def _run_peer_battle_e2e(tmp_path):
         assert int(round(host.engine.tamagotchi.happiness)) == 70
         assert int(round(guest.engine.tamagotchi.happiness)) == 45
 
+        await _wait_until(lambda: bool(guest_unity_battle_ends))
         loaded_host = load_game(host_save)
         loaded_guest = load_game(guest_save)
         assert int(round(loaded_host.happiness)) == 70
@@ -170,5 +190,7 @@ async def _run_peer_battle_e2e(tmp_path):
     await guest.stop()
 
 
-def test_peer_to_peer_battle_e2e(tmp_path):
-    asyncio.run(_run_peer_battle_e2e(tmp_path))
+@pytest.mark.parametrize("with_mini_game", [True, False], ids=["legacy", "direct-battle"])
+def test_peer_to_peer_battle_e2e(tmp_path, monkeypatch, with_mini_game):
+    monkeypatch.setattr("game_engine.core.tamagotchi.time", SimpleNamespace(time=lambda: 1_000_000.0))
+    asyncio.run(_run_peer_battle_e2e(tmp_path, with_mini_game))

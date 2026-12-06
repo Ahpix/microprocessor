@@ -74,7 +74,7 @@ class PeerBattleClient:
         if loop and loop.is_running():
             asyncio.run_coroutine_threadsafe(self.send_packet(msg_type, payload), loop)
 
-    def start(self, host_url: str, loop: Optional[asyncio.AbstractEventLoop] = None):
+    def start(self, host_url: str, loop: Optional[asyncio.AbstractEventLoop] = None, *, with_mini_game: bool = True):
         """백그라운드 비동기 태스크로 호스트에 접속 및 배틀 시작"""
         if loop is not None:
             self.loop = loop
@@ -85,7 +85,7 @@ class PeerBattleClient:
         self.host_url = host_url
         target_loop = self.loop or asyncio.get_running_loop()
         self.loop = target_loop
-        self._task = target_loop.create_task(self._run(host_url))
+        self._task = target_loop.create_task(self._run(host_url, with_mini_game))
         return self._task
 
     async def stop(self):
@@ -116,9 +116,9 @@ class PeerBattleClient:
             except Exception:
                 break
 
-    async def _run(self, host_url: str):
+    async def _run(self, host_url: str, with_mini_game: bool):
         try:
-            async with websockets.connect(host_url) as ws:
+            async with websockets.connect(host_url, open_timeout=5) as ws:
                 self.ws = ws
                 self._log(f"🔗 [PeerClient] 호스트({host_url}) 연결 성공! 배틀 신청 전송...")
 
@@ -126,6 +126,7 @@ class PeerBattleClient:
                 await self.send_packet("battle_invite", {
                     "player_id": self.engine.tamagotchi.pet_id,
                     "name": self.engine.tamagotchi.name,
+                    "with_mini_game": with_mini_game,
                 })
 
                 self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())

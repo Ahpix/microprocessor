@@ -43,7 +43,7 @@ class TamagotchiServer:
         port: int = SERVER_PORT,
         device_id: str = "pi01",
         pet_name: str = "Tama",
-        pet_id: str = "pet01",
+        pet_id: Optional[str] = None,
         save_path: Optional[str] = None,
     ):
         self.enable_hardware = enable_hardware
@@ -54,7 +54,11 @@ class TamagotchiServer:
         self.loop: Optional[asyncio.AbstractEventLoop] = None
 
         # 1. 저장 데이터 불러오기 또는 신규 다마고치 생성
-        pet = load_game(self.save_path) or Tamagotchi(name=pet_name, pet_id=pet_id)
+        pet = load_game(self.save_path)
+        if pet is None:
+            pet = Tamagotchi(name=pet_name, pet_id=pet_id or "pet01")
+        elif pet_id is not None:
+            pet.pet_id = pet_id
 
         # 2. 게임 엔진 초기화 (상태 변화, LED 명령, 게스트 배틀 입력 포워딩 콜백 등록)
         self.engine = GameEngine(
@@ -143,14 +147,17 @@ class TamagotchiServer:
             *(client.send(message) for client in clients), return_exceptions=True,
         )
 
-    async def start_peer_battle(self, host_url: str):
+    async def start_peer_battle(self, host_url: str, *, with_mini_game: bool = True):
         """게스트 파이로서 지정된 호스트 파이 URL에 배틀 연결을 시작한다."""
         if self.engine.battle_manager is not None or self.peer_client.is_connected:
             return {"status": "error", "code": "INVALID_STATE", "message": "Already in a battle"}
         if not self.engine.tamagotchi.is_alive or self.engine.tamagotchi.is_sleeping:
             return {"status": "error", "code": "INVALID_STATE", "message": "Pet cannot battle right now"}
         loop = self.loop or asyncio.get_running_loop()
-        self.peer_client.start(host_url, loop=loop)
+        try:
+            self.peer_client.start(host_url, loop=loop, with_mini_game=with_mini_game)
+        except RuntimeError:
+            return {"status": "error", "code": "INVALID_STATE", "message": "Already connecting to a host"}
         return {"status": "accepted"}
 
     async def broadcast_state(self, state):
@@ -180,7 +187,7 @@ class TamagotchiServer:
                     self._last_turn_result_key = res_key
                     await self._broadcast(clients, "result", bm.last_turn_result)
 
-            if battle is None:
+            if battle is None and self.engine.battle_manager is None:
                 self._guest_connection = None
                 self._guest_player_id = None
                 end_payload = self.engine.last_battle_end_payload
@@ -296,7 +303,11 @@ class TamagotchiServer:
             if not isinstance(host_url, str) or not (host_url.startswith("ws://") or host_url.startswith("wss://")):
                 await self._error(websocket, msg_id, "INVALID_PAYLOAD", "Expected valid ws:// host_url")
                 return
-            res = await self.start_peer_battle(host_url)
+            with_mini_game = payload.get("with_mini_game", True)
+            if not isinstance(with_mini_game, bool):
+                await self._error(websocket, msg_id, "INVALID_PAYLOAD", "Expected a boolean with_mini_game")
+                return
+            res = await self.start_peer_battle(host_url, with_mini_game=with_mini_game)
             if res["status"] == "accepted":
                 await websocket.send(self._message("ack", {"reply_to": msg_id, "status": "accepted"}))
             else:
@@ -308,6 +319,10 @@ class TamagotchiServer:
                 host = self.engine.tamagotchi
                 guest_id = payload.get("player_id")
                 guest_name = payload.get("name")
+                with_mini_game = payload.get("with_mini_game", True)
+                if not isinstance(with_mini_game, bool):
+                    await self._error(websocket, msg_id, "INVALID_PAYLOAD", "Expected a boolean with_mini_game")
+                    return
                 if (not isinstance(guest_id, str) or not guest_id or guest_id == host.pet_id
                         or not isinstance(guest_name, str) or not guest_name):
                     await self._error(websocket, msg_id, "INVALID_PAYLOAD", "Expected a distinct guest player ID and name")
@@ -329,7 +344,7 @@ class TamagotchiServer:
                 self._last_guest_activity = time.time()
                 self.engine.start_battle(BattleManager(
                     battle_id, self.engine.device_id, host.pet_id, host.name,
-                    guest_id, guest_name, with_mini_game=True,
+                    guest_id, guest_name, with_mini_game=with_mini_game,
                 ))
 
         elif msg_type == "mini_game_input":
@@ -476,7 +491,7 @@ class TamagotchiServer:
 def parse_server_args(argv=None):
     parser = argparse.ArgumentParser(description="라즈베리파이 다마고치 통합 WebSocket 서버")
     parser.add_argument("--device-id", default="pi01", help="기기 식별자 (기본: pi01)")
-    parser.add_argument("--pet-id", default="pet01", help="다마고치 ID (기본: pet01)")
+    parser.add_argument("--pet-id", help="저장 캐릭터에 사용할 고유 ID (새 캐릭터 기본: pet01)")
     parser.add_argument("--pet-name", default="Tama", help="다마고치 이름 (기본: Tama)")
     parser.add_argument("--host", default=SERVER_HOST, help=f"바인드 호스트 (기본: {SERVER_HOST})")
     parser.add_argument("--port", type=int, default=SERVER_PORT, help=f"포트 번호 (기본: {SERVER_PORT})")
