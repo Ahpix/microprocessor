@@ -103,6 +103,9 @@ public sealed class MiniGameScreen : MonoBehaviour
     [SerializeField] private string serverUrl = "ws://127.0.0.1:8765";
     [SerializeField] private CatAnimation catAnimation;
     [SerializeField] private CatEmotionController catEmotion;
+    [SerializeField] private Button feedMenu;
+    [SerializeField] private Button playMenu;
+    [SerializeField] private Button sleepMenu;
     private string status = "";
     private string localPetId;
     private string pendingChallengeId;
@@ -137,6 +140,7 @@ public sealed class MiniGameScreen : MonoBehaviour
     private Button disconnect;
     private HorizontalLayoutGroup controls;
     private Button[] keys;
+    private GameObject[] menuBorders;
 
     private bool Connected => socket?.State == WebSocketState.Open;
     private bool CanCare => Connected && pet?.is_alive == true
@@ -280,6 +284,8 @@ public sealed class MiniGameScreen : MonoBehaviour
             careUi = data.ui;
             localPetId = pet?.pet_id;
             if (battle != null || wasInBattle || pet?.is_sleeping == true)
+                showBattleSetup = false;
+            else if (previousMenu == "battle" && careUi?.selected_menu != "battle")
                 showBattleSetup = false;
             else if (careUi?.selected_menu == "battle" && previousMenu != "battle")
                 showBattleSetup = true;
@@ -456,6 +462,57 @@ public sealed class MiniGameScreen : MonoBehaviour
             CreateButton(row.transform, "C", () => Press("C")),
         };
         BuildCareStatus();
+        menuBorders = new[]
+        {
+            CreateMenuBorder(feedMenu), CreateMenuBorder(playMenu),
+            CreateMenuBorder(sleepMenu), CreateMenuBorder(battleSetup),
+        };
+    }
+
+    private static GameObject CreateMenuBorder(Button target)
+    {
+        if (target == null)
+            return null;
+
+        // Separate edges keep the icon and caption visible and do not intercept touches.
+        var border = new GameObject("Selected menu border", typeof(RectTransform), typeof(LayoutElement));
+        var rect = (RectTransform)border.transform;
+        rect.SetParent(target.transform, false);
+        rect.anchorMin = Vector2.zero;
+        rect.anchorMax = Vector2.one;
+        rect.offsetMin = new Vector2(-5, -5);
+        rect.offsetMax = new Vector2(5, 5);
+        border.GetComponent<LayoutElement>().ignoreLayout = true;
+        for (int i = 0; i < 4; i++)
+        {
+            var edge = new GameObject("Border edge", typeof(RectTransform), typeof(Image));
+            var edgeRect = (RectTransform)edge.transform;
+            edgeRect.SetParent(rect, false);
+            bool horizontal = i < 2;
+            float side = i % 2;
+            edgeRect.anchorMin = horizontal ? new Vector2(0, side) : new Vector2(side, 0);
+            edgeRect.anchorMax = horizontal ? new Vector2(1, side) : new Vector2(side, 1);
+            edgeRect.pivot = horizontal ? new Vector2(0.5f, side) : new Vector2(side, 0.5f);
+            edgeRect.sizeDelta = horizontal ? new Vector2(0, 5) : new Vector2(5, 0);
+            edgeRect.anchoredPosition = Vector2.zero;
+            var image = edge.GetComponent<Image>();
+            image.color = Color.red;
+            image.raycastTarget = false;
+        }
+        border.SetActive(false);
+        return border;
+    }
+
+    private void DrawMenuSelection()
+    {
+        string selected = CanCare && !pet.is_sleeping && battle == null && careUi?.mode == "home"
+            ? careUi.selected_menu : null;
+        int index = selected switch { "feed" => 0, "play" => 1, "sleep" => 2, "battle" => 3, _ => -1 };
+        for (int i = 0; i < menuBorders.Length; i++)
+        {
+            if (menuBorders[i] != null)
+                menuBorders[i].SetActive(i == index);
+        }
     }
 
     private static void PositionPanel(RectTransform rect, bool atTop, float inset)
@@ -606,6 +663,7 @@ public sealed class MiniGameScreen : MonoBehaviour
             PositionPanel(panelRect, atTop, inset);
 
         careStatus.SetActive(hasPetStatus);
+        DrawMenuSelection();
         addressField.gameObject.SetActive(!Connected);
         connect.gameObject.SetActive(!Connected);
         battleSetup.gameObject.SetActive(canSetUp);
