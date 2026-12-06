@@ -153,14 +153,14 @@ async def _run_peer_battle_e2e(tmp_path):
             and guest.engine.get_state()["ui"]["mode"] == "home"
         )
 
-        # 각자의 행복도(+20 / -5)와 save.json 독립 저장 확인
-        assert host.engine.tamagotchi.happiness == 70
-        assert guest.engine.tamagotchi.happiness == 45
+        # 각자의 행복도(+20 / -5)와 save.json 독립 저장 확인 (실시간 감쇄 오차 허용)
+        assert int(round(host.engine.tamagotchi.happiness)) == 70
+        assert int(round(guest.engine.tamagotchi.happiness)) == 45
 
         loaded_host = load_game(host_save)
         loaded_guest = load_game(guest_save)
-        assert loaded_host.happiness == 70
-        assert loaded_guest.happiness == 45
+        assert int(round(loaded_host.happiness)) == 70
+        assert int(round(loaded_guest.happiness)) == 45
         assert len(guest_unity_battle_ends) >= 1
 
         task_a.cancel()

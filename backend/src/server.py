@@ -93,6 +93,7 @@ class TamagotchiServer:
         self._last_mini_game_event = None
         self._last_turn_result_key = None
         self._last_battle_end_id = None
+        self._last_saved_battle_id = None
         self._ws_server = None
 
     def _on_hardware_button_event(self, event_dict: Dict[str, Any]):
@@ -111,7 +112,12 @@ class TamagotchiServer:
         self.peer_client.send_packet_threadsafe(msg_type, payload)
 
     def _on_engine_state_change(self, state: Dict[str, Any]):
-        """엔진 상태가 변경되었을 때 스마트폰 클라이언트들에 브로드캐스트"""
+        """엔진 상태가 변경되었을 때 배틀 종료 저장 및 스마트폰 클라이언트들에 브로드캐스트"""
+        if state.get("battle") is None and self.engine.last_battle_end_payload is not None:
+            b_id = self.engine.last_battle_end_payload.get("battle_id")
+            if b_id != self._last_saved_battle_id:
+                self._last_saved_battle_id = b_id
+                save_game(self.engine.tamagotchi, self.save_path)
         if self.loop and self.loop.is_running():
             asyncio.run_coroutine_threadsafe(self.broadcast_state(state), self.loop)
 
@@ -177,10 +183,14 @@ class TamagotchiServer:
                 self._guest_connection = None
                 self._guest_player_id = None
                 end_payload = self.engine.last_battle_end_payload
-                if end_payload is not None and end_payload.get("battle_id") != self._last_battle_end_id:
-                    self._last_battle_end_id = end_payload.get("battle_id")
-                    await self._broadcast(clients, "battle_end", end_payload)
-                    save_game(self.engine.tamagotchi, self.save_path)
+                if end_payload is not None:
+                    b_id = end_payload.get("battle_id")
+                    if b_id != self._last_battle_end_id:
+                        self._last_battle_end_id = b_id
+                        await self._broadcast(clients, "battle_end", end_payload)
+                    if b_id != self._last_saved_battle_id:
+                        self._last_saved_battle_id = b_id
+                        save_game(self.engine.tamagotchi, self.save_path)
 
             await self._broadcast(clients, "state", state)
 
@@ -362,7 +372,8 @@ class TamagotchiServer:
             if websocket is self._guest_connection:
                 self._guest_connection = None
                 self._guest_player_id = None
-                if self.engine.battle_manager is not None:
+                bm = self.engine.battle_manager
+                if bm is not None and bm.phase != "ended":
                     print("⚠️ [배틀 중단] 게스트 연결 해제로 진행 중인 배틀을 무효 종료합니다.")
                     self.engine.abort_battle()
             with self.clients_lock:
@@ -381,7 +392,8 @@ class TamagotchiServer:
             if local_clients and (time.time() - self.last_ping_time > HEARTBEAT_TIMEOUT_SEC):
                 self.engine.set_connection_status(False)
 
-            if guest_ws is not None and self.engine.battle_manager is not None:
+            bm = self.engine.battle_manager
+            if guest_ws is not None and bm is not None and bm.phase != "ended":
                 try:
                     await guest_ws.send(self._message("ping", {}))
                 except Exception:
