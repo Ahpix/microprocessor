@@ -123,6 +123,7 @@
 | pet.last_update | number | 시간 경과에 따른 상태 변화를 마지막으로 계산한 시각 |
 | ui.mode | string | home / sleep / mini_game / battle |
 | ui.selected_menu | string 또는 null | feed / play / sleep / battle. 홈이 아니면 null |
+| ui.last_care_action | object (선택) | 마지막으로 성공한 먹이/놀이의 type (feed / play)과 version (해당 행동의 state_version). 첫 스냅샷은 애니메이션 재생 없이 기준으로 삼고, 이후 새 version만 재생한다. |
 | battle | object 또는 null | 배틀 중 표시할 상태. 10절 참고 |
 
 ### 불변 조건

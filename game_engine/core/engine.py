@@ -56,8 +56,9 @@ class GameEngine:
 
         # UI 모드 및 선택 메뉴 (protocol.md 4절)
         # 불변조건: mode가 home일 때만 selected_menu가 문자열, 그 외에는 None
-        self.mode = MODE_HOME
-        self.selected_menu = MENU_FEED
+        self.mode = MODE_SLEEP if self.tamagotchi.is_sleeping else MODE_HOME
+        self.selected_menu = None if self.mode == MODE_SLEEP else MENU_FEED
+        self._last_care_action: Optional[Dict[str, Any]] = None
 
         # 배틀 매니저 (호스트일 때 사용) 및 게스트 배틀 상태 (게스트일 때 사용)
         self.battle_manager: Optional[BattleManager] = None
@@ -67,6 +68,7 @@ class GameEngine:
 
         # 상태 버전 (클라이언트에 보이는 상태가 변경될 때마다 증가)
         self.state_version = 1
+        self._published_care_state = self._visible_care_state()
 
         # 연결 상태 (Heartbeat 기준)
         self.is_connected = True
@@ -92,15 +94,22 @@ class GameEngine:
             except Exception:
                 pass
 
+        self._published_care_state = self._visible_care_state()
+
         if self.on_led_command:
             try:
                 self.on_led_command(self._generate_led_command_unlocked())
             except Exception:
                 pass
 
+    def _visible_care_state(self):
+        pet = self.tamagotchi
+        return (round(pet.satiety), round(pet.happiness), round(pet.energy), pet.is_alive, pet.is_sleeping)
+
     def _get_state_unlocked(self) -> Dict[str, Any]:
+        pet = self.tamagotchi.to_pet_dict()
         # 수면 중이면서 수면 시간이 종료되었는지 검사하여 모드 자동 동기화
-        if self.mode == MODE_SLEEP and not self.tamagotchi.is_sleeping:
+        if self.mode == MODE_SLEEP and not pet["is_sleeping"]:
             self.mode = MODE_HOME
             self.selected_menu = MENU_FEED
 
@@ -109,13 +118,17 @@ class GameEngine:
         else:
             battle_data = self.guest_battle_state
 
+        ui = {
+            "mode": self.mode,
+            "selected_menu": self.selected_menu if self.mode == MODE_HOME else None,
+        }
+        if self._last_care_action is not None:
+            ui["last_care_action"] = self._last_care_action.copy()
+
         return {
             "state_version": self.state_version,
-            "pet": self.tamagotchi.to_pet_dict(),
-            "ui": {
-                "mode": self.mode,
-                "selected_menu": self.selected_menu if self.mode == MODE_HOME else None,
-            },
+            "pet": pet,
+            "ui": ui,
             "battle": battle_data,
         }
 
@@ -169,14 +182,14 @@ class GameEngine:
         - 배틀 선택 마감 및 결과 표시 종료 처리
         """
         with self.lock:
-            was_sleeping = self.tamagotchi.is_sleeping
-            self.tamagotchi._update_stats()
-
-            # 수면이 시간 만료로 자동 종료된 경우 모드 복귀
-            if was_sleeping and not self.tamagotchi.is_sleeping and self.mode == MODE_SLEEP:
-                self.mode = MODE_HOME
-                self.selected_menu = MENU_FEED
-                self._mark_state_changed()
+            pet = self.tamagotchi
+            pet._update_stats()
+            if self.mode in (MODE_HOME, MODE_SLEEP):
+                if self.mode == MODE_SLEEP and not pet.is_sleeping:
+                    self.mode = MODE_HOME
+                    self.selected_menu = MENU_FEED
+                if self._visible_care_state() != self._published_care_state:
+                    self._mark_state_changed()
                 return
 
             battle = self.battle_manager
@@ -275,11 +288,12 @@ class GameEngine:
 
         elif button == BUTTON_B:
             # B: 선택 / 확인
-            if self.selected_menu == MENU_FEED:
-                return self.tamagotchi.feed()
-
-            elif self.selected_menu == MENU_PLAY:
-                return self.tamagotchi.play()
+            if self.selected_menu in (MENU_FEED, MENU_PLAY):
+                action = self.tamagotchi.feed if self.selected_menu == MENU_FEED else self.tamagotchi.play
+                if not action():
+                    return False
+                self._last_care_action = {"type": self.selected_menu, "version": self.state_version + 1}
+                return True
 
             elif self.selected_menu == MENU_SLEEP:
                 if self.tamagotchi.sleep():

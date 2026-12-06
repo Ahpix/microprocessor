@@ -8,6 +8,10 @@ public class CatAnimation : MonoBehaviour
 
     private bool isSleeping = false;
     private bool isBusy = false;
+    private bool serverControlled;
+    private Coroutine careAction;
+
+    public void UseServerState() => serverControlled = true;
 
     private string[] randomActions =
     {
@@ -27,8 +31,11 @@ public class CatAnimation : MonoBehaviour
             return;
         }
 
-        StartCoroutine(AutoWalk());
-        StartCoroutine(RandomIdleActions());
+        if (!serverControlled)
+        {
+            StartCoroutine(AutoWalk());
+            StartCoroutine(RandomIdleActions());
+        }
     }
 
     // Random walking
@@ -103,18 +110,23 @@ public class CatAnimation : MonoBehaviour
     // Eat button
     public void Eat()
     {
-        if (isSleeping || isBusy) return;
-
-        StartCoroutine(PlayAction("Eat"));
+        if (isSleeping || (isBusy && !serverControlled)) return;
+        StopCareAction();
+        careAction = StartCoroutine(PlayAction(false));
     }
 
     // Sleep button
     public void Sleep()
     {
-        if (isSleeping || isBusy) return;
-
+        if (isSleeping || (isBusy && !serverControlled)) return;
+        StopCareAction();
         isSleeping = true;
-        animator.SetTrigger("Sleep");
+        animator.ResetTrigger("Eat");
+        animator.ResetTrigger("Wake Up");
+        if (serverControlled)
+            animator.Play("cat_sleep", 0, 0f);
+        else
+            animator.SetTrigger("Sleep");
     }
 
     // Wake up button
@@ -123,26 +135,41 @@ public class CatAnimation : MonoBehaviour
         if (!isSleeping) return;
 
         isSleeping = false;
+        animator.ResetTrigger("Sleep");
         animator.SetTrigger("Wake Up");
     }
 
     // Play button
     public void Play()
     {
-        if (isSleeping || isBusy) return;
-
-        StartCoroutine(PlayAction("Play"));
+        if (isSleeping || (isBusy && !serverControlled)) return;
+        StopCareAction();
+        careAction = StartCoroutine(PlayAction(true));
     }
 
-    // Other actions
-    IEnumerator PlayAction(string trigger)
+    private void StopCareAction()
+    {
+        if (careAction == null)
+            return;
+
+        StopCoroutine(careAction);
+        careAction = null;
+        animator.SetBool("IsWalking", false);
+        isBusy = false;
+    }
+
+    private IEnumerator PlayAction(bool walk)
     {
         isBusy = true;
+        if (walk)
+            animator.SetBool("IsWalking", true);
+        else
+            animator.SetTrigger("Eat");
 
-        animator.SetTrigger(trigger);
+        yield return new WaitForSeconds(walk ? 2f : 3f);
 
-        yield return new WaitForSeconds(3f);
-
+        animator.SetBool("IsWalking", false);
         isBusy = false;
+        careAction = null;
     }
 }
