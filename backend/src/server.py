@@ -2,6 +2,7 @@
 백엔드 통합 WebSocket 서버 (server.py)
 스마트폰(Unity 클라이언트) 및 라즈베리파이 물리 조작기(버튼 3개 + LED 4개)를
 게임 엔진과 한 몸으로 묶어 실시간 양방향 통신을 제공하는 통합 서버입니다.
+또한 Pi-to-Pi 1:1 배틀 시 호스트 서버 또는 게스트 클라이언트 역할을 수행합니다.
 """
 
 import os
@@ -25,6 +26,7 @@ from typing import Set, Dict, Any, Optional
 import websockets
 
 from backend.src.config import SERVER_HOST, SERVER_PORT, PROTOCOL_VERSION, HEARTBEAT_TIMEOUT_SEC
+from backend.src.peer_client import PeerBattleClient
 from game_engine.core.engine import GameEngine
 from game_engine.core.tamagotchi import Tamagotchi
 from game_engine.battle.battle_manager import BattleManager
@@ -33,43 +35,65 @@ from hardware.src.hardware_manager import HardwareManager
 
 
 class TamagotchiServer:
-    def __init__(self, enable_hardware: bool = True):
+    def __init__(
+        self,
+        enable_hardware: bool = True,
+        host: str = SERVER_HOST,
+        port: int = SERVER_PORT,
+        device_id: str = "pi01",
+        pet_name: str = "Tama",
+        pet_id: str = "pet01",
+        save_path: Optional[str] = None,
+    ):
         self.enable_hardware = enable_hardware
+        self.host = host
+        self.port = port
+        self.save_path = save_path
         self.running: bool = True
         self.loop: Optional[asyncio.AbstractEventLoop] = None
 
         # 1. 저장 데이터 불러오기 또는 신규 다마고치 생성
-        pet = load_game() or Tamagotchi(name="Tama", pet_id="pet01")
+        pet = load_game(self.save_path) or Tamagotchi(name=pet_name, pet_id=pet_id)
 
-        # 2. 게임 엔진 초기화 (상태 변화 및 LED 명령 콜백 등록)
+        # 2. 게임 엔진 초기화 (상태 변화, LED 명령, 게스트 배틀 입력 포워딩 콜백 등록)
         self.engine = GameEngine(
             tamagotchi=pet,
-            device_id="pi01",
+            device_id=device_id,
             on_state_change=self._on_engine_state_change,
-            on_led_command=self._on_engine_led_command
+            on_led_command=self._on_engine_led_command,
+            on_guest_battle_input=self._on_guest_battle_input,
         )
 
-        # 3. 하드웨어 조작기(버튼 3개 + LED 4개) 초기화
+        # 3. 게스트용 Pi-to-Pi 클라이언트
+        self.peer_client = PeerBattleClient(
+            engine=self.engine,
+            on_save=lambda: save_game(self.engine.tamagotchi, self.save_path),
+        )
+
+        # 4. 하드웨어 조작기(버튼 3개 + LED 4개) 초기화
         self.hw: Optional[HardwareManager] = None
         if self.enable_hardware:
             self.hw = HardwareManager(
-                device_id="pi01",
+                device_id=device_id,
                 on_send_event=self._on_hardware_button_event
             )
             # 초기 LED 상태 적용
             initial_leds = self.engine.generate_led_command()
             self.hw.handle_led_command(initial_leds)
 
-        # 4. 접속된 웹소켓 클라이언트(스마트폰 등) 집합
+        # 5. 접속된 웹소켓 클라이언트(스마트폰 및 게스트 파이) 집합
         self.clients: Set[websockets.WebSocketServerProtocol] = set()
         self.last_ping_time: float = time.time()
+        self._last_guest_activity: float = time.time()
         self.clients_lock = threading.Lock()
         self._broadcast_lock = asyncio.Lock()
         self._invite_lock = asyncio.Lock()
         self._guest_connection = None
         self._guest_player_id = None
         self._last_mini_game_event = None
+        self._last_turn_result_key = None
         self._last_battle_end_id = None
+        self._ws_server = None
 
     def _on_hardware_button_event(self, event_dict: Dict[str, Any]):
         """라즈베리파이 물리 버튼이 눌렸을 때 호출 (하드웨어 인터럽트 스레드)"""
@@ -80,9 +104,11 @@ class TamagotchiServer:
 
         if button:
             print(f"🔘 [물리 버튼 입력 감지] >> Button {button}")
-            # 게임 엔진에 버튼 입력 전달
-            res = self.engine.handle_button_event(button=button, event=event, message_id=msg_id)
-            # 상태 변경 브로드캐스트는 on_state_change 콜백에 의해 비동기로 자동 전송됨
+            self.engine.handle_button_event(button=button, event=event, message_id=msg_id)
+
+    def _on_guest_battle_input(self, msg_type: str, payload: Dict[str, Any]):
+        """게스트 배틀 중 물리/로컬 버튼 입력을 호스트 파이로 전달"""
+        self.peer_client.send_packet_threadsafe(msg_type, payload)
 
     def _on_engine_state_change(self, state: Dict[str, Any]):
         """엔진 상태가 변경되었을 때 스마트폰 클라이언트들에 브로드캐스트"""
@@ -110,8 +136,18 @@ class TamagotchiServer:
             *(client.send(message) for client in clients), return_exceptions=True,
         )
 
+    async def start_peer_battle(self, host_url: str):
+        """게스트 파이로서 지정된 호스트 파이 URL에 배틀 연결을 시작한다."""
+        if self.engine.battle_manager is not None or self.peer_client.is_connected:
+            return {"status": "error", "code": "INVALID_STATE", "message": "Already in a battle"}
+        if not self.engine.tamagotchi.is_alive or self.engine.tamagotchi.is_sleeping:
+            return {"status": "error", "code": "INVALID_STATE", "message": "Pet cannot battle right now"}
+        loop = self.loop or asyncio.get_running_loop()
+        self.peer_client.start(host_url, loop=loop)
+        return {"status": "accepted"}
+
     async def broadcast_state(self, state):
-        """엔진에서 캡처한 상태와 미니게임 이벤트를 생성 순서대로 전송한다."""
+        """엔진에서 캡처한 상태와 미니게임/턴결과/배틀종료 이벤트를 순서대로 전송한다."""
         async with self._broadcast_lock:
             with self.clients_lock:
                 clients = list(self.clients)
@@ -129,6 +165,14 @@ class TamagotchiServer:
                     self._last_mini_game_event = event_key
                     await self._broadcast(clients, "mini_game", payload)
 
+            # 호스트인 경우 턴 확정 결과(result) 브로드캐스트
+            bm = self.engine.battle_manager
+            if bm is not None and bm.last_turn_result is not None:
+                res_key = (bm.battle_id, bm.last_turn_result.get("turn"))
+                if res_key != self._last_turn_result_key:
+                    self._last_turn_result_key = res_key
+                    await self._broadcast(clients, "result", bm.last_turn_result)
+
             if battle is None:
                 self._guest_connection = None
                 self._guest_player_id = None
@@ -136,12 +180,12 @@ class TamagotchiServer:
                 if end_payload is not None and end_payload.get("battle_id") != self._last_battle_end_id:
                     self._last_battle_end_id = end_payload.get("battle_id")
                     await self._broadcast(clients, "battle_end", end_payload)
+                    save_game(self.engine.tamagotchi, self.save_path)
 
             await self._broadcast(clients, "state", state)
 
-            if battle is not None and battle.get("phase") == "ended":
-                bm = self.engine.battle_manager
-                if bm is not None and bm.battle_id == battle.get("battle_id") and bm.battle_id != self._last_battle_end_id:
+            if battle is not None and battle.get("phase") == "ended" and bm is not None:
+                if bm.battle_id == battle.get("battle_id") and bm.battle_id != self._last_battle_end_id:
                     self._last_battle_end_id = bm.battle_id
                     await self._broadcast(clients, "battle_end", bm.get_battle_end_payload())
 
@@ -151,7 +195,7 @@ class TamagotchiServer:
         }))
 
     async def handle_message(self, websocket: websockets.WebSocketServerProtocol, message_str: str):
-        """스마트폰 클라이언트로부터 수신된 JSON 패킷 파싱 및 처리"""
+        """클라이언트(스마트폰 또는 게스트 파이)로부터 수신된 JSON 패킷 파싱 및 처리"""
         try:
             data = json.loads(message_str)
         except Exception:
@@ -170,10 +214,14 @@ class TamagotchiServer:
             await self._error(websocket, None, "INVALID_PAYLOAD", "Expected a message ID")
             return
 
+        if websocket is self._guest_connection:
+            self._last_guest_activity = time.time()
+
         # 1. Ping / Pong (Heartbeat)
         if msg_type == "ping":
-            self.last_ping_time = time.time()
-            self.engine.set_connection_status(True)
+            if websocket is not self._guest_connection:
+                self.last_ping_time = time.time()
+                self.engine.set_connection_status(True)
             pong_msg = {
                 "protocol_version": PROTOCOL_VERSION,
                 "type": "pong",
@@ -186,6 +234,10 @@ class TamagotchiServer:
                 }
             }
             await websocket.send(json.dumps(pong_msg))
+
+        elif msg_type == "pong":
+            # 게스트 파이의 응답 확인 (이미 _last_guest_activity 갱신됨)
+            pass
 
         # 2. 전체 상태 요청 (state_request)
         elif msg_type == "state_request":
@@ -219,7 +271,19 @@ class TamagotchiServer:
             }
             await websocket.send(json.dumps(ack_msg))
 
-        # 4. 배틀 신청 수신 (battle_invite - 게스트 ➔ 호스트)
+        # 3-1. 로컬 Unity가 자기 파이에게 상대 호스트 파이로 배틀 접속 요청 (peer_battle_request)
+        elif msg_type == "peer_battle_request":
+            host_url = payload.get("host_url")
+            if not isinstance(host_url, str) or not (host_url.startswith("ws://") or host_url.startswith("wss://")):
+                await self._error(websocket, msg_id, "INVALID_PAYLOAD", "Expected valid ws:// host_url")
+                return
+            res = await self.start_peer_battle(host_url)
+            if res["status"] == "accepted":
+                await websocket.send(self._message("ack", {"reply_to": msg_id, "status": "accepted"}))
+            else:
+                await self._error(websocket, msg_id, res["code"], res["message"])
+
+        # 4. 배틀 신청 수신 (battle_invite - 게스트 파이 ➔ 호스트 파이)
         elif msg_type == "battle_invite":
             async with self._invite_lock:
                 host = self.engine.tamagotchi
@@ -229,7 +293,8 @@ class TamagotchiServer:
                         or not isinstance(guest_name, str) or not guest_name):
                     await self._error(websocket, msg_id, "INVALID_PAYLOAD", "Expected a distinct guest player ID and name")
                     return
-                if self.engine.battle_manager is not None or not host.is_alive or host.is_sleeping:
+                if (self.engine.battle_manager is not None or self.engine.is_guest_battle
+                        or not host.is_alive or host.is_sleeping):
                     await self._error(websocket, msg_id, "INVALID_STATE", "Host pet cannot battle right now")
                     return
 
@@ -242,6 +307,7 @@ class TamagotchiServer:
                 }))
                 self._guest_connection = websocket
                 self._guest_player_id = guest_id
+                self._last_guest_activity = time.time()
                 self.engine.start_battle(BattleManager(
                     battle_id, self.engine.device_id, host.pet_id, host.name,
                     guest_id, guest_name, with_mini_game=True,
@@ -275,13 +341,13 @@ class TamagotchiServer:
             if res["success"]:
                 await websocket.send(self._message("ack", {"reply_to": msg_id, "status": "accepted", **res}))
             else:
-                await websocket.send(self._message("error", {"reply_to": msg_id, "code": res["error_code"], **res}))
+                await self._error(websocket, msg_id, res["error_code"], res["message"])
 
     async def client_handler(self, websocket: websockets.WebSocketServerProtocol):
-        """개별 스마트폰 클라이언트 연결 관리"""
+        """개별 WebSocket 클라이언트(스마트폰 또는 게스트 파이) 연결 관리"""
         with self.clients_lock:
             self.clients.add(websocket)
-        print(f"\n🎉 [접속 성공] 스마트폰 클라이언트 연결됨! (IP: {websocket.remote_address})")
+        print(f"\n🎉 [접속 성공] 클라이언트 연결됨! (IP: {websocket.remote_address})")
         self.engine.set_connection_status(True)
 
         try:
@@ -292,24 +358,39 @@ class TamagotchiServer:
         finally:
             with self.clients_lock:
                 self.clients.discard(websocket)
-            print(f"\n⚠️ [연결 해제] 스마트폰 클라이언트 종료됨 (IP: {websocket.remote_address})")
+            print(f"\n⚠️ [연결 해제] 클라이언트 종료됨 (IP: {websocket.remote_address})")
             if websocket is self._guest_connection:
                 self._guest_connection = None
                 self._guest_player_id = None
                 if self.engine.battle_manager is not None:
                     print("⚠️ [배틀 중단] 게스트 연결 해제로 진행 중인 배틀을 무효 종료합니다.")
                     self.engine.abort_battle()
-            if not self.clients:
+            with self.clients_lock:
+                has_local_clients = any(c is not self._guest_connection for c in self.clients)
+            if not has_local_clients:
                 self.engine.set_connection_status(False)
 
     async def heartbeat_watcher(self):
-        """1초 주기로 ping 수신 여부를 검사하여 연결 끊김 감지"""
+        """1초 주기로 ping/pong을 검사하여 Unity 및 게스트 파이 연결 끊김 감지"""
         while self.running:
             await asyncio.sleep(1.0)
-            if self.clients:
-                if time.time() - self.last_ping_time > HEARTBEAT_TIMEOUT_SEC:
-                    # 3초 이상 ping 무응답 시 연결 끊김 처리 ➔ 물리 LED 깜빡임 전환
-                    self.engine.set_connection_status(False)
+            with self.clients_lock:
+                local_clients = [c for c in self.clients if c is not self._guest_connection]
+                guest_ws = self._guest_connection
+
+            if local_clients and (time.time() - self.last_ping_time > HEARTBEAT_TIMEOUT_SEC):
+                self.engine.set_connection_status(False)
+
+            if guest_ws is not None and self.engine.battle_manager is not None:
+                try:
+                    await guest_ws.send(self._message("ping", {}))
+                except Exception:
+                    pass
+                if time.time() - self._last_guest_activity > HEARTBEAT_TIMEOUT_SEC:
+                    print("⚠️ [배틀 중단] 게스트 파이 응답 시간 초과로 배틀을 무효 종료합니다.")
+                    self._guest_connection = None
+                    self._guest_player_id = None
+                    self.engine.abort_battle()
 
     async def tick_loop(self):
         """엔진 시간 경과 주기적 틱 및 15초 자동 세이브"""
@@ -321,22 +402,23 @@ class TamagotchiServer:
             save_counter += 1
             if save_counter >= 15:
                 save_counter = 0
-                save_game(self.engine.tamagotchi)
+                save_game(self.engine.tamagotchi, self.save_path)
 
     async def start(self):
         """통합 WebSocket 서버 시작"""
         self.loop = asyncio.get_running_loop()
+        self.peer_client.loop = self.loop
 
         print("=" * 65)
         print(" 🐣 라즈베리파이 다마고치 통합 WebSocket 서버 가동")
         print("=" * 65)
-        print(f"  - WebSocket 주소 : ws://{SERVER_HOST}:{SERVER_PORT}")
+        print(f"  - WebSocket 주소 : ws://{self.host}:{self.port}")
         print(f"  - 하드웨어 조작기: {'연결 활성화 (버튼/LED)' if self.hw else '비활성화'}")
-        print(f"  - 캐릭터 이름    : {self.engine.tamagotchi.name}")
+        print(f"  - 캐릭터 이름    : {self.engine.tamagotchi.name} ({self.engine.tamagotchi.pet_id})")
         print("=" * 65)
-        print("  스마트폰(Unity 앱) 또는 가상 클라이언트 접속을 기다리는 중입니다...\n")
+        print("  스마트폰(Unity 앱) 또는 상대 라즈베리파이 접속을 기다리는 중입니다...\n")
 
-        server = await websockets.serve(self.client_handler, SERVER_HOST, SERVER_PORT)
+        self._ws_server = await websockets.serve(self.client_handler, self.host, self.port)
         watcher_task = asyncio.create_task(self.heartbeat_watcher())
         tick_task = asyncio.create_task(self.tick_loop())
 
@@ -346,12 +428,25 @@ class TamagotchiServer:
             pass
         finally:
             self.running = False
-            server.close()
-            await server.wait_closed()
-            save_game(self.engine.tamagotchi)
+            watcher_task.cancel()
+            tick_task.cancel()
+            await self.peer_client.stop()
+            self._ws_server.close()
+            await self._ws_server.wait_closed()
+            save_game(self.engine.tamagotchi, self.save_path)
             if self.hw:
                 self.hw.cleanup()
             print("[INFO] 서버와 하드웨어가 안전하게 정리되었습니다.")
+
+    async def stop(self):
+        """테스트 및 데모 환경에서 서버를 안전하게 종료"""
+        self.running = False
+        await self.peer_client.stop()
+        if self._ws_server is not None:
+            self._ws_server.close()
+            await self._ws_server.wait_closed()
+        if self.hw:
+            self.hw.cleanup()
 
 
 def run_server():
