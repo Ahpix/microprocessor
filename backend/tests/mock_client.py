@@ -154,6 +154,7 @@ async def interactive_input_loop(websocket, client_state: MockClientState):
     print(" 📱 가상 스마트폰 조작 인터페이스 활성화")
     print("   [a / b / c + Enter] : 홈 메뉴 조작 / 미니게임 A·B·C / 배틀 공격·방어·스킬")
     print("   [battle + Enter]    : 게스트로 배틀 신청 (battle_invite)")
+    print("   [p2p <호스트URL>]   : 연결된 파이가 상대 파이로 P2P 배틀 걸기 (peer_battle_request)")
     print("   [q + Enter]         : 클라이언트 종료")
     print("=" * 65 + "\n")
 
@@ -162,12 +163,21 @@ async def interactive_input_loop(websocket, client_state: MockClientState):
             line = await loop.run_in_executor(None, sys.stdin.readline)
             if not line:
                 break
-            cmd = line.strip().lower()
+            raw_cmd = line.strip()
+            cmd = raw_cmd.lower()
 
             if cmd == "q":
                 print("[종료] 클라이언트를 종료합니다.")
                 await websocket.close()
                 break
+
+            if cmd.startswith("p2p "):
+                host_url = raw_cmd[4:].strip()
+                await websocket.send(_make_packet("peer_battle_request", {
+                    "host_url": host_url,
+                }))
+                print(f"📤 [P2P 배틀 연결 요청] target_host={host_url}")
+                continue
 
             if cmd == "battle":
                 await websocket.send(_make_packet("battle_invite", {

@@ -16,6 +16,7 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+import argparse
 import asyncio
 import json
 import time
@@ -223,6 +224,14 @@ class TamagotchiServer:
         if not isinstance(msg_id, str) or not msg_id:
             await self._error(websocket, None, "INVALID_PAYLOAD", "Expected a message ID")
             return
+        if data.get("protocol_version") != PROTOCOL_VERSION:
+            await self._error(
+                websocket,
+                msg_id,
+                "UNSUPPORTED_VERSION",
+                f"Expected protocol_version {PROTOCOL_VERSION}",
+            )
+            return
 
         if websocket is self._guest_connection:
             self._last_guest_activity = time.time()
@@ -353,6 +362,9 @@ class TamagotchiServer:
             else:
                 await self._error(websocket, msg_id, res["error_code"], res["message"])
 
+        else:
+            await self._error(websocket, msg_id, "UNKNOWN_TYPE", f"Unsupported message type: {msg_type}")
+
     async def client_handler(self, websocket: websockets.WebSocketServerProtocol):
         """개별 WebSocket 클라이언트(스마트폰 또는 게스트 파이) 연결 관리"""
         with self.clients_lock:
@@ -461,8 +473,29 @@ class TamagotchiServer:
             self.hw.cleanup()
 
 
-def run_server():
-    server = TamagotchiServer(enable_hardware=True)
+def parse_server_args(argv=None):
+    parser = argparse.ArgumentParser(description="라즈베리파이 다마고치 통합 WebSocket 서버")
+    parser.add_argument("--device-id", default="pi01", help="기기 식별자 (기본: pi01)")
+    parser.add_argument("--pet-id", default="pet01", help="다마고치 ID (기본: pet01)")
+    parser.add_argument("--pet-name", default="Tama", help="다마고치 이름 (기본: Tama)")
+    parser.add_argument("--host", default=SERVER_HOST, help=f"바인드 호스트 (기본: {SERVER_HOST})")
+    parser.add_argument("--port", type=int, default=SERVER_PORT, help=f"포트 번호 (기본: {SERVER_PORT})")
+    parser.add_argument("--save-path", default=None, help="세이브 파일 경로 (기본: data/save.json)")
+    parser.add_argument("--no-hw", action="store_true", help="하드웨어 GPIO 비활성화 (PC 테스트용)")
+    return parser.parse_args(argv)
+
+
+def run_server(argv=None):
+    args = parse_server_args(argv)
+    server = TamagotchiServer(
+        enable_hardware=not args.no_hw,
+        host=args.host,
+        port=args.port,
+        device_id=args.device_id,
+        pet_name=args.pet_name,
+        pet_id=args.pet_id,
+        save_path=args.save_path,
+    )
     try:
         asyncio.run(server.start())
     except KeyboardInterrupt:
